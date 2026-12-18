@@ -134,6 +134,8 @@ def main():
                     help="retain ratios to compare (fraction of visual tokens kept)")
     ap.add_argument("--max-new-tokens", type=int, default=48)
     ap.add_argument("--repeats", type=int, default=3, help="timed runs per setting (median reported)")
+    ap.add_argument("--vision-chunk", type=int, default=0,
+                    help="encode the video this many temporal units at a time (0: all at once); Qwen2/2.5/3-VL")
     ap.add_argument("--trust-remote-code", action="store_true",
                     help="load the processor's code from the model repo (needed by Qwen/Qwen4-35B-A3B)")
     # PreViC hyper-parameters (defaults reproduce the paper)
@@ -150,6 +152,8 @@ def main():
     model = AutoModelForImageTextToText.from_pretrained(args.model, dtype=torch.bfloat16, device_map="auto")
     # processor= is only needed by families that mark video frames in text (InternVL)
     model = previc.hf.wrap(model, retain_ratio=args.ratios[0], config=cfg, processor=processor)
+    if args.vision_chunk > 0:  # bounds the vision encoder's memory, pruned or not
+        previc.hf.chunk_vision(model, args.vision_chunk)
 
     frames, meta = read_frames(args.video, args.frames)
     inputs = build_inputs(processor, frames, meta, args.question).to(model.device)

@@ -35,6 +35,8 @@ from .adapters import (
 __all__ = [
     "wrap",
     "unwrap",
+    "chunk_vision",
+    "unchunk_vision",
     "prune_inputs",
     "PruneReport",
     "Adapter",
@@ -298,3 +300,63 @@ def unwrap(model):
         model.generate = orig
         del model._previc_original_generate
     return model
+
+
+# Vision towers whose attention never crosses temporal units (per-frame cu_seqlens and windows):
+# encoding a video a few temporal units at a time is the same computation as all at once.
+_CHUNKABLE = ("qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe")
+
+
+def chunk_vision(model, units: int = 1):
+    """Run the vision tower ``units`` temporal units at a time to bound its peak memory.
+
+    One temporal unit is ``temporal_patch_size`` frames (2 for Qwen).  The vision encoder's
+    temporary buffers then cover one unit instead of the whole video, so the peak of a ``generate``
+    call follows the language model, which PreViC shrinks.  It is independent of PreViC: it also
+    applies to unpruned calls.  In fp32 the features match the all-at-once encoder to float
+    rounding; in bf16 rounding accumulates differently through the vision layers, so features
+    and answers can differ slightly (see the README).  Returns the model; undo with
+    :func:`unchunk_vision`.
+    """
+
+    mtype = getattr(model.config, "model_type", None)
+    if mtype not in _CHUNKABLE:
+        raise NotImplementedError(f"chunk_vision supports {_CHUNKABLE}, not {mtype!r}")
+    if units < 1:
+        raise ValueError("units must be >= 1")
+    vis = model.model.visual
+    full = getattr(vis, "_previc_full_forward", None) or vis.forward
+    vis._previc_full_forward = full
+
+    def forward(hidden_states, grid_thw, **kwargs):
+        outs, offset = [], 0
+        for t, h, w in grid_thw.tolist():
+            for start in range(0, t, units):
+                tc = min(units, t - start)
+                n = tc * h * w
+                outs.append(full(hidden_states[offset:offset + n], grid_thw.new_tensor([[tc, h, w]]), **kwargs))
+                offset += n
+        if len(outs) == 1:
+            return outs[0]
+        out = outs[0]
+        for key in ("last_hidden_state", "pooler_output"):
+            if torch.is_tensor(getattr(out, key, None)):
+                setattr(out, key, torch.cat([getattr(o, key) for o in outs]))
+        if getattr(out, "deepstack_features", None) is not None:  # Qwen3-VL
+            out.deepstack_features = [torch.cat(fs) for fs in zip(*(o.deepstack_features for o in outs))]
+        return out
+
+    vis.forward = forward
+    return model
+
+
+def unchunk_vision(model):
+    """Undo :func:`chunk_vision`."""
+
+    vis = model.model.visual
+    full = getattr(vis, "_previc_full_forward", None)
+    if full is not None:
+        vis.forward = full
+        del vis._previc_full_forward
+    return model
+

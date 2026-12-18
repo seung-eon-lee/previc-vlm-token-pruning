@@ -538,3 +538,35 @@ def test_internvl_generate_and_processor_required(internvl_model):
         assert out.shape[1] == one["input_ids"].shape[1] + 2
     finally:
         phf.unwrap(model)
+
+
+@pytest.mark.parametrize("family", ["qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe"])
+def test_chunk_vision_same_features_and_generate(family):
+    """Encoding one temporal unit at a time is the same computation (fp32) and works under PreViC."""
+
+    torch.manual_seed(0)
+    model = FAMILIES[family]().eval()
+    inputs = make_inputs(family, n_videos=2)
+    vis = model.model.visual
+    with torch.no_grad():
+        ref = vis(inputs["pixel_values_videos"], grid_thw=inputs["video_grid_thw"])
+        phf.chunk_vision(model, 1)
+        got = vis(inputs["pixel_values_videos"], grid_thw=inputs["video_grid_thw"])
+    torch.testing.assert_close(got.pooler_output, ref.pooler_output, atol=1e-5, rtol=1e-4)
+    if getattr(ref, "deepstack_features", None) is not None:
+        for a, b in zip(got.deepstack_features, ref.deepstack_features):
+            torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-4)
+    phf.wrap(model, retain_ratio=0.5)
+    out = model.generate(**inputs, max_new_tokens=3, do_sample=False)
+    assert out.shape[1] == inputs["input_ids"].shape[1] + 3
+    phf.unchunk_vision(model)
+    assert not hasattr(vis, "_previc_full_forward")
+    phf.unwrap(model)
+
+
+def test_chunk_vision_unsupported_family():
+    torch.manual_seed(0)
+    model = FAMILIES["llava_onevision"]().eval()
+    with pytest.raises(NotImplementedError):
+        phf.chunk_vision(model, 1)
+

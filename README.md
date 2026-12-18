@@ -87,39 +87,72 @@ TTFT stays. With a 2k-token prompt on a desktop GPU, decoding dominates the tota
 KV-cache savings grow with more frames, longer videos and slower (edge) devices. Every option of
 the script is listed in the next section (`python examples/quickstart.py --help`).
 
-#### Where the memory goes
+#### Memory by stage
 
-For Qwen2.5-VL-7B / Qwen3-VL-8B the KV cache shrinks with the retain ratio (-68 % / -65 % at
-r=0.3), but peak memory falls by only 0.10 GB / 0.23 GB (-0.6 % / -1.3 %, weights included):
-without pruning the peak is in the language-model prefill, and with pruning it moves to the vision encoder, which PreViC does not touch. `examples/memory_profile.py`
-hooks every attention, MLP and norm module and charges each stretch of the call to the module (or
-the gap between modules) where it happened. Peak memory above the weights and inputs, in GB
-(same clip, RTX A5000):
+`examples/memory_profile.py` hooks every attention, MLP and norm module and charges each stretch of
+one `generate` call to its stage. Peak memory per stage in GB above the weights and inputs, with
+the change against the unpruned call (16 frames, RTX A5000, bf16, 48 new tokens):
 
-| Model | Setting | Vision encoder | PreViC selection | LLM prefill | Decode | Peak of the call |
-|---|---|---:|---:|---:|---:|---|
-| Qwen2.5-VL-7B | unpruned | 0.448 | - | **0.549** | 0.189 | prefill MLP |
-| | r=0.5 | **0.448** | 0.347 | 0.289 | 0.111 | vision attention |
-| | r=0.3 | **0.448** | 0.347 | 0.185 | 0.079 | vision attention |
-| | r=0.1 | **0.448** | 0.347 | 0.082 | 0.048 | vision attention |
-| Qwen3-VL-8B | unpruned | 0.378 | - | **0.606** | 0.359 | prefill MLP |
-| | r=0.5 | **0.378** | 0.330 | 0.323 | 0.201 | vision attention |
-| | r=0.3 | **0.378** | 0.330 | 0.211 | 0.133 | vision attention |
-| | r=0.1 | **0.378** | 0.330 | 0.095 | 0.069 | vision attention |
+| Model | Stage | unpruned | r=0.5 | r=0.3 | r=0.1 |
+|---|---|---:|---:|---:|---:|
+| Qwen2.5-VL-7B | vision encoder | 0.448 | 0.448 (-0.000, -0%) | 0.448 (-0.000, -0%) | 0.448 (-0.000, -0%) |
+|  | PreViC selection + merge | 0.172 | 0.157 (-0.015, -9%) | 0.157 (-0.015, -9%) | 0.157 (-0.015, -9%) |
+|  | LLM prefill | 0.549 | 0.289 (-0.260, -47%) | 0.185 (-0.365, -66%) | 0.082 (-0.467, -85%) |
+|  | decode | 0.189 | 0.111 (-0.077, -41%) | 0.079 (-0.110, -58%) | 0.048 (-0.141, -75%) |
+|  | **whole call (peak)** | 0.549 | 0.448 (-0.102, -19%) | 0.448 (-0.102, -19%) | 0.448 (-0.102, -19%) |
+| | KV cache (end of call) | 0.141 | 0.073 (-0.069, -48%) | 0.045 (-0.096, -68%) | 0.018 (-0.123, -87%) |
+| Qwen3-VL-8B | vision encoder | 0.378 | 0.378 (-0.000, -0%) | 0.378 (-0.000, -0%) | 0.378 (-0.000, -0%) |
+|  | PreViC selection + merge | 0.187 | 0.178 (-0.009, -5%) | 0.178 (-0.009, -5%) | 0.178 (-0.009, -5%) |
+|  | LLM prefill | 0.606 | 0.323 (-0.283, -47%) | 0.211 (-0.395, -65%) | 0.095 (-0.511, -84%) |
+|  | decode | 0.359 | 0.200 (-0.160, -44%) | 0.133 (-0.226, -63%) | 0.069 (-0.290, -81%) |
+|  | **whole call (peak)** | 0.606 | 0.378 (-0.229, -38%) | 0.378 (-0.228, -38%) | 0.378 (-0.229, -38%) |
+| | KV cache (end of call) | 0.279 | 0.149 (-0.130, -47%) | 0.097 (-0.182, -65%) | 0.045 (-0.234, -84%) |
 
-* **Vision encoder.** Its attention layers peak at the same value at every ratio (Qwen2.5-VL: 0.08 GB
-  held plus 0.37 GB of temporary buffers for the 9,568 patches of 16 frames before the 2x2 merge),
-  since PreViC selects tokens from the encoder's output.
-* **LLM prefill.** The unpruned peak (Qwen2.5-VL) is the MLP of a decoder layer: the KV cache and hidden
-  states built so far (0.27 GB) plus the MLP's intermediate activations for all 2,420 prompt tokens
-  (0.28 GB). Both scale with the prompt length, so pruning cuts the prefill peak by 47 / 66 / 85 %.
-* **PreViC selection** (the step between the vision merger and the language model) briefly needs
-  0.20-0.28 GB of temporary memory, below the vision-encoder peak here.
+* **Prefill and decode shrink with the kept tokens.** Prefill memory is the KV cache built so far
+  plus each layer's MLP activations for the whole prompt, so it drops by 47 / 66 / 85 %
+  (Qwen2.5-VL); decode is mostly the KV cache, which drops by 48 / 68 / 87 %. The stage peaks fall a
+  little less than the token count because about 0.02-0.03 GB in each does not depend on it.
+* **The vision encoder does not.** PreViC selects from the encoder's output, so the encoder still
+  sees every frame (Qwen2.5-VL: 9,568 patches before the 2x2 merge). Once prefill is smaller, the
+  encoder sets the peak of the whole call, which is why the call peak falls by only 19 % / 38 %.
+* **PreViC's own selection step** stays below the unpruned merge step: it scores tokens in
+  blocks, so its temporary memory is bounded (the kept tokens are identical to scoring all at
+  once, checked against the research implementation on real checkpoints).
 
-So the saving in peak memory is capped by the vision-encoder peak: pruning helps the peak as far
-as the language model (prefill, or a KV cache that keeps growing during long answers) is the larger
-part. Larger language models next to the same vision tower should sit further on that side; we
-have not measured them yet.
+#### Getting the saving into the peak: encode the video in chunks
+
+The vision encoders of Qwen2-VL, Qwen2.5-VL and Qwen3-VL attend only within one temporal unit (two
+frames), so the video can be encoded one unit at a time: `previc.hf.chunk_vision(model, units=1)`
+(or `--vision-chunk 1` in the two example scripts). This is independent of PreViC and applies to
+the unpruned baseline too. The encoder's peak falls to about a quarter (Qwen2.5-VL, 16 frames:
+0.448 to 0.115 GB; it still grows with the frames because the features of every frame are kept),
+and the peak of the call follows the language model, which PreViC shrinks. Peak of the whole call
+(GB above weights and inputs, change against unpruned with the same encoding):
+
+| Model | Frames | Vision encoding | unpruned | r=0.5 | r=0.3 | r=0.1 |
+|---|---:|---|---:|---:|---:|---:|
+| Qwen2.5-VL-7B | 16 | all at once | 0.549 | 0.448 (-0.102, -19%) | 0.448 (-0.102, -19%) | 0.448 (-0.102, -19%) |
+| Qwen2.5-VL-7B | 16 | 1 unit per call | 0.545 | 0.291 (-0.254, -47%) | 0.184 (-0.361, -66%) | 0.157 (-0.389, -71%) |
+| Qwen2.5-VL-7B | 32 | all at once | 1.083 | 0.894 (-0.189, -17%) | 0.894 (-0.189, -17%) | 0.894 (-0.189, -17%) |
+| Qwen2.5-VL-7B | 32 | 1 unit per call | 1.082 | 0.570 (-0.512, -47%) | 0.364 (-0.719, -66%) | 0.267 (-0.815, -75%) |
+| Qwen2.5-VL-7B | 64 | all at once | 2.160 | 1.781 (-0.378, -18%) | 1.781 (-0.378, -18%) | 1.781 (-0.378, -18%) |
+| Qwen2.5-VL-7B | 64 | 1 unit per call | 2.159 | 1.132 (-1.027, -48%) | 0.723 (-1.436, -66%) | 0.489 (-1.670, -77%) |
+| Qwen3-VL-8B | 16 | all at once | 0.606 | 0.378 (-0.229, -38%) | 0.378 (-0.228, -38%) | 0.378 (-0.229, -38%) |
+| Qwen3-VL-8B | 16 | 1 unit per call | 0.610 | 0.325 (-0.285, -47%) | 0.214 (-0.396, -65%) | 0.179 (-0.431, -71%) |
+| Qwen3-VL-8B | 64 | all at once | 2.393 | 1.511 (-0.882, -37%) | 1.511 (-0.882, -37%) | 1.511 (-0.882, -37%) |
+| Qwen3-VL-8B | 64 | 1 unit per call | 2.400 | 1.270 (-1.130, -47%) | 0.815 (-1.585, -66%) | 0.716 (-1.684, -70%) |
+
+More frames alone do not help: the encoder and the prefill both grow linearly with the frames, so
+without chunking the saving stays at about 18 % (Qwen2.5-VL). With chunking it follows the kept
+tokens down to r=0.3 at every length (-47 % / -66 %), and the absolute saving grows with the video
+(64 frames, r=0.3: 1.44 GB); at r=0.1 the chunked encoder and the selection step become the floor.
+With the weights included (16.6 GB for Qwen2.5-VL-7B in bf16) the percentage of total memory is
+smaller; it should be larger for long videos or quantized weights, which we have not measured yet.
+
+Chunked encoding is the same computation but not bit-identical in bf16. In fp32 the features match
+the all-at-once encoder to 1e-5 (mean token cosine 1.000000); in bf16 the rounding builds up
+differently through the vision layers (Qwen2.5-VL, 16 frames: mean token cosine 0.9966, lowest
+0.66), and answers can change in wording.
 
 ### Options and hyper-parameters
 
@@ -138,6 +171,7 @@ have not measured them yet.
 | `images` | `wrap`, `prune_inputs` | `auto` | `auto`, `fallback`, `keep` | image inputs: `auto` prunes them only when the request has no video |
 | `processor` | `wrap`, `prune_inputs` | `None` | the model's processor | needed only by InternVL (frames are marked in text) |
 | `--max-new-tokens` | quickstart | `48` | | |
+| `--vision-chunk` / `chunk_vision(units)` | quickstart, `previc.hf` | off | 1 to the number of temporal units | encode the video this many temporal units (2 frames) at a time, pruned or not; Qwen2-VL / Qwen2.5-VL / Qwen3-VL only; see [Memory by stage](#memory-by-stage) |
 | `--repeats` | quickstart | `3` | ≥ 1 | timed runs per setting; the median is printed |
 | `--trust-remote-code` | quickstart | off | on, off | loads the processor's code from the model repo; needed by `Qwen/Qwen4-35B-A3B` |
 

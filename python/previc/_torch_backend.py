@@ -30,12 +30,20 @@ def _topk_stable(scores: torch.Tensor, k: int) -> torch.Tensor:
     return torch.sort(order).values
 
 
+# Temporary memory of the scoring steps is bounded by processing rows in blocks of about this many
+# float32 elements (16 MiB per temporary). Each row goes through the same operations as without
+# blocks; tests check that the selected tokens do not change.
+_BLOCK_ELEMS = 1 << 22
+
+
 def _select_anchor_frames(V: torch.Tensor, n_anchors: int) -> torch.Tensor:
-    n_frames = V.shape[0]
-    diff = (V[1:] - V[:-1]).pow(2).sum(dim=-1).mean(dim=-1)
-    novelty = torch.empty(n_frames, device=V.device, dtype=diff.dtype)
+    n_frames, n_tok, dim = V.shape
+    novelty = torch.empty(n_frames, device=V.device, dtype=V.dtype)
     novelty[0] = float("inf")
-    novelty[1:] = diff
+    step = max(1, _BLOCK_ELEMS // max(1, n_tok * dim))
+    for s in range(1, n_frames, step):
+        e = min(n_frames, s + step)
+        novelty[s:e] = (V[s:e] - V[s - 1:e - 1]).pow(2).sum(dim=-1).mean(dim=-1)
     return _topk_stable(novelty, min(n_anchors, n_frames))
 
 
@@ -46,8 +54,20 @@ def _knn_residual(targets: torch.Tensor, pool: torch.Tensor, k: int, eps: float)
     if n_pool == 0:
         return targets.norm(dim=-1)
     k = min(k, n_pool)
-    sims = F.normalize(targets, dim=-1) @ F.normalize(pool, dim=-1).t()
+    pool_n = F.normalize(pool, dim=-1).t()
+    step = max(1, _BLOCK_ELEMS // max(1, k * targets.shape[-1], n_pool))
+    if step >= targets.shape[0]:
+        return _knn_residual_block(targets, pool, pool_n, k, eps)
+    out = torch.empty(targets.shape[0], device=targets.device, dtype=targets.dtype)
+    for s in range(0, targets.shape[0], step):
+        out[s:s + step] = _knn_residual_block(targets[s:s + step], pool, pool_n, k, eps)
+    return out
+
+
+def _knn_residual_block(targets, pool, pool_n, k: int, eps: float) -> torch.Tensor:
+    sims = F.normalize(targets, dim=-1) @ pool_n
     knn_idx = torch.topk(sims, k, dim=-1).indices  # neighbour SET matters, not its order
+    del sims
     basis = pool[knn_idx]  # [N, k, D]
     gram = basis @ basis.transpose(-1, -2)  # [N, k, k]
     proj = (basis * targets.unsqueeze(1)).sum(dim=-1)  # [N, k]

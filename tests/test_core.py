@@ -123,3 +123,25 @@ def test_matches_research_reference(backend):
         sel = previc.select(arr, r100 / 100.0, backend=backend)
         got = np.asarray(sel.indices.tolist())
         np.testing.assert_array_equal(got, data[f"{key}_idx"], err_msg=key)
+
+
+@pytest.mark.parametrize("shape", [(8, 150, 64), (16, 64, 256), (5, 299, 96)])
+@pytest.mark.parametrize("ratio", [0.5, 0.3, 0.1])
+def test_blocked_scoring_keeps_selection(monkeypatch, shape, ratio):
+    """Scoring in row blocks (bounded temporary memory) selects the same tokens as all at once."""
+
+    from previc import _torch_backend as tb
+
+    x = torch.randn(*shape, generator=torch.Generator().manual_seed(sum(shape)))
+    whole = previc.select(x, ratio, backend="torch")
+    monkeypatch.setattr(tb, "_BLOCK_ELEMS", 1 << 12)  # forces many blocks
+    blocked = previc.select(x, ratio, backend="torch")
+    assert torch.equal(torch.as_tensor(whole.indices), torch.as_tensor(blocked.indices))
+    assert whole.anchor_frames == blocked.anchor_frames
+
+
+def test_blocked_scoring_matches_research_reference(monkeypatch):
+    from previc import _torch_backend as tb
+
+    monkeypatch.setattr(tb, "_BLOCK_ELEMS", 1 << 12)
+    test_matches_research_reference("torch")
