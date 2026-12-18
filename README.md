@@ -120,12 +120,10 @@ SmolVLM2, GLM-4.1V, VideoLLaMA3, Gemma) are being added.
 
 ## Citation
 
-The camera-ready author list will be filled in when the ICLR 2027 proceedings are public.
-
 ```bibtex
 @inproceedings{lee2027previc,
   title     = {PreViC: Predictive Visual Compression for Video Vision-Language Models},
-  author    = {Lee, Seungeon and others},
+  author    = {Lee, Seungeon and Lee, Sang-Chul and Yu, Hwanjo},
   booktitle = {International Conference on Learning Representations (ICLR)},
   year      = {2027}
 }
