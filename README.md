@@ -123,7 +123,7 @@ SmolVLM2, GLM-4.1V, VideoLLaMA3, Gemma) are being added.
 ```bibtex
 @inproceedings{lee2027previc,
   title     = {PreViC: Predictive Visual Compression for Video Vision-Language Models},
-  author    = {Lee, Seungeon and Lee, Sang-Chul and Yu, Hwanjo},
+  author    = {Seungeon Lee and Sang-Chul Lee and Hwanjo Yu},
   booktitle = {International Conference on Learning Representations (ICLR)},
   year      = {2027}
 }
