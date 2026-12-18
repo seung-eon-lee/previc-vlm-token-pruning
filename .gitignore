@@ -1,0 +1,10 @@
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.so
+*.dylib
+*.dll
+.pytest_cache/
+.venv/
+*.npz.partial

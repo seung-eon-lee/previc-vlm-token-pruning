@@ -1,0 +1,9 @@
+PreViC: Predictive Visual Compression
+Copyright 2026 Seungeon Lee
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Portions intended for contribution to third-party projects (for example the
+llama.cpp integration under integrations/llama.cpp/) may additionally be offered
+under the MIT License where the receiving project requires it; such files say so
+in their headers.

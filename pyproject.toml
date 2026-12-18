@@ -1,0 +1,51 @@
+[build-system]
+requires = ["scikit-build-core>=0.10"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "previc"
+version = "0.1.0"
+description = "PreViC: training-free visual token pruning for video VLMs (Hugging Face transformers, C/C++, llama.cpp)"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.10"
+authors = [{ name = "Seungeon Lee" }]
+keywords = [
+  "vlm", "video-llm", "token-pruning", "visual-token-pruning", "token-compression",
+  "multimodal", "efficient-inference", "edge-ai", "transformers", "llama.cpp",
+  "qwen2.5-vl", "qwen3-vl", "llava-onevision", "internvl",
+]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: C",
+  "Programming Language :: C++",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+]
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+torch = ["torch>=2.1"]
+hf = ["torch>=2.1", "transformers>=5.18"]
+test = ["pytest>=8", "torch>=2.1"]
+
+[project.urls]
+Homepage = "https://github.com/seygodin/previc-vlm-token-pruning"
+Issues = "https://github.com/seygodin/previc-vlm-token-pruning/issues"
+
+[tool.scikit-build]
+wheel.packages = ["python/previc"]
+wheel.py-api = "py3"
+cmake.define = { PREVIC_PYTHON = "ON", PREVIC_BUILD_TESTS = "OFF" }
+cmake.build-type = "Release"
+sdist.exclude = ["integrations/**/build", "**/__pycache__"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

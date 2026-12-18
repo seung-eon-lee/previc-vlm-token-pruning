@@ -1,0 +1,312 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tiny random-weight models: PreViC through transformers must equal masking the dropped tokens.
+
+For every family the pruned forward pass is compared with the UNPRUNED sequence in which the
+dropped visual tokens are removed from attention (mask 0) while every surviving token keeps the
+position it would have after pruning (native M-RoPE ids for Qwen, compact ids for 1-D models).
+Causal attention makes the two mathematically identical, so the last-token logits must agree.
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+transformers = pytest.importorskip("transformers")
+
+import previc  # noqa: E402
+from previc import hf as phf  # noqa: E402
+from previc.hf.adapters import get_adapter  # noqa: E402
+
+TXT = dict(vocab_size=200, hidden_size=64, intermediate_size=128, num_hidden_layers=2,
+           num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=4096)
+VS, VE, VID, IMG, TS = 150, 151, 152, 153, 154
+
+
+def _qwen25():
+    cfg = transformers.Qwen2_5_VLConfig(
+        text_config=dict(TXT, rope_parameters={"rope_type": "default", "rope_theta": 10000.0,
+                                               "mrope_section": [2, 3, 3]}),
+        vision_config=dict(depth=2, hidden_size=32, intermediate_size=64, num_heads=2,
+                           out_hidden_size=64, patch_size=14, spatial_merge_size=2,
+                           temporal_patch_size=2, window_size=56, fullatt_block_indexes=[1],
+                           tokens_per_second=2),
+        image_token_id=IMG, video_token_id=VID, vision_start_token_id=VS, vision_end_token_id=VE,
+    )
+    return transformers.Qwen2_5_VLForConditionalGeneration(cfg)
+
+
+def _qwen3():
+    cfg = transformers.Qwen3VLConfig(
+        text_config=dict(TXT, head_dim=16, rope_parameters={"rope_type": "default", "rope_theta": 10000.0,
+                                                            "mrope_section": [4, 2, 2],
+                                                            "mrope_interleaved": True}),
+        vision_config=dict(depth=2, hidden_size=32, intermediate_size=64, num_heads=2,
+                           out_hidden_size=64, patch_size=16, spatial_merge_size=2,
+                           temporal_patch_size=2, num_position_embeddings=64,
+                           deepstack_visual_indexes=[0, 1]),
+        image_token_id=IMG, video_token_id=VID, vision_start_token_id=VS, vision_end_token_id=VE,
+    )
+    return transformers.Qwen3VLForConditionalGeneration(cfg)
+
+
+def _llava_ov():
+    cfg = transformers.LlavaOnevisionConfig(
+        vision_config=dict(model_type="siglip_vision_model", hidden_size=32, intermediate_size=64,
+                           num_hidden_layers=2, num_attention_heads=2, image_size=56, patch_size=7),
+        text_config=dict(TXT, model_type="qwen2"),
+        image_token_index=IMG, video_token_index=VID, vision_feature_layer=-1,
+        vision_feature_select_strategy="full",
+    )
+    return transformers.LlavaOnevisionForConditionalGeneration(cfg)
+
+
+def _llava_next_video():
+    cfg = transformers.LlavaNextVideoConfig(
+        vision_config=dict(model_type="clip_vision_model", hidden_size=32, intermediate_size=64,
+                           num_hidden_layers=2, num_attention_heads=2, image_size=56, patch_size=7,
+                           projection_dim=32),
+        text_config=dict(TXT, model_type="llama"),
+        image_token_index=IMG, video_token_index=VID, vision_feature_layer=-1,
+    )
+    return transformers.LlavaNextVideoForConditionalGeneration(cfg)
+
+
+def _text(n, g):
+    return torch.randint(1, 100, (n,), generator=g).tolist()
+
+
+def _qwen_video_tokens(family, t, hw):
+    if family == "qwen3_vl":  # Qwen3-VL: one timestamp + span per temporal cell
+        ids = []
+        for _ in range(t):
+            ids += [TS, VS] + [VID] * hw + [VE]
+        return ids
+    return [VS] + [VID] * (t * hw) + [VE]
+
+
+def _batch(rows: list[list[int]], extra: dict):
+    L = max(len(r) for r in rows)
+    ids = torch.zeros(len(rows), L, dtype=torch.long)
+    mask = torch.zeros(len(rows), L, dtype=torch.long)
+    for i, r in enumerate(rows):
+        ids[i, L - len(r):] = torch.tensor(r)
+        mask[i, L - len(r):] = 1
+    out = {"input_ids": ids, "attention_mask": mask}
+    out.update(extra)
+    return out
+
+
+def make_inputs(family: str, n_videos: int = 1, seed: int = 0):
+    g = torch.Generator().manual_seed(seed)
+    rows, extra = [], {}
+    if family in ("qwen2_5_vl", "qwen3_vl"):
+        t, h, w = 4, 8, 8
+        patch = 14 if family == "qwen2_5_vl" else 16
+        hw = h * w // 4
+        for i in range(n_videos):
+            rows.append(_text(5 + 3 * i, g) + _qwen_video_tokens(family, t, hw) + _text(4, g))
+        extra["pixel_values_videos"] = torch.randn(n_videos * t * h * w, 3 * 2 * patch * patch, generator=g)
+        extra["video_grid_thw"] = torch.tensor([[t, h, w]] * n_videos)
+        if family == "qwen2_5_vl":
+            extra["second_per_grid_ts"] = torch.ones(n_videos)
+        batch = _batch(rows, extra)
+        batch["mm_token_type_ids"] = (batch["input_ids"] == VID).long() * 2
+        return batch
+    frames, per_frame = 4, 16
+    n_tok = frames * per_frame + (1 if family == "llava_onevision" else 0)
+    for i in range(n_videos):
+        rows.append(_text(5 + 3 * i, g) + [VID] * n_tok + _text(4, g))
+    extra["pixel_values_videos"] = torch.randn(n_videos, frames, 3, 56, 56, generator=g)
+    return _batch(rows, extra)
+
+
+FAMILIES = {
+    "qwen2_5_vl": _qwen25,
+    "qwen3_vl": _qwen3,
+    "llava_onevision": _llava_ov,
+    "llava_next_video": _llava_next_video,
+}
+
+
+@pytest.fixture(scope="module", params=sorted(FAMILIES))
+def family_model(request):
+    torch.manual_seed(0)
+    model = FAMILIES[request.param]().eval()
+    return request.param, model
+
+
+def _reference_logits(model, family, inputs, keep_mask):
+    """Unpruned sequence, dropped tokens masked out, surviving tokens at their pruned positions."""
+
+    adapter = get_adapter(model)
+    if adapter.position_kind == "mrope":
+        pos = adapter.full_positions(model, inputs)
+    else:
+        pos = (keep_mask.long().cumsum(-1) - 1).clamp(min=0)
+    kw = dict(inputs)
+    kw["attention_mask"] = keep_mask.long()
+    kw["position_ids"] = pos
+    return model(**kw).logits[:, -1]
+
+
+@torch.no_grad()
+def test_ratio_one_is_identity(family_model):
+    family, model = family_model
+    inputs = make_inputs(family)
+    kw, rep = phf.prune_inputs(model, inputs, 1.0, for_generate=False)
+    assert torch.equal(kw["input_ids"], inputs["input_ids"])
+    assert rep.visual_tokens_after == rep.visual_tokens_before
+    torch.testing.assert_close(model(**kw).logits, model(**inputs).logits, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("n_videos", [1, 2])
+@pytest.mark.parametrize("mode", ["paper", "exact"])
+@torch.no_grad()
+def test_pruned_equals_masked(family_model, n_videos, mode):
+    family, model = family_model
+    inputs = make_inputs(family, n_videos=n_videos, seed=n_videos)
+    cfg = previc.PreViCConfig(budget_mode=mode)
+    kw, rep = phf.prune_inputs(model, inputs, 0.4, cfg, for_generate=False)
+    assert rep.visual_tokens_after < rep.visual_tokens_before
+    assert kw["input_ids"].shape[1] < inputs["input_ids"].shape[1]
+    for sels in rep.selections.values():
+        for s in sels:
+            if mode == "exact":
+                assert s.realized_tokens == s.target_tokens
+    got = model(**kw).logits[:, -1]
+    ref = _reference_logits(model, family, inputs, rep.keep_mask)
+    torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4)
+
+
+@torch.no_grad()
+def test_wrapped_generate(family_model):
+    family, model = family_model
+    inputs = make_inputs(family, n_videos=2, seed=5)
+    phf.wrap(model, retain_ratio=0.4)
+    try:
+        out = model.generate(**inputs, max_new_tokens=3, do_sample=False)
+        rep = model.previc_last_report
+        L = inputs["input_ids"].shape[1]
+        assert torch.equal(out[:, :L], inputs["input_ids"])
+        assert out.shape[1] == L + 3
+        ref = _reference_logits(model, family, inputs, rep.keep_mask)
+        assert torch.equal(out[:, L], ref.argmax(-1))
+        # disabled per call -> plain generate
+        out_full = model.generate(**inputs, max_new_tokens=2, do_sample=False, previc_ratio=None)
+        assert model.previc_last_report is None and out_full.shape[1] == L + 2
+    finally:
+        phf.unwrap(model)
+
+
+@torch.no_grad()
+def test_wrapped_beam_search(family_model):
+    family, model = family_model
+    inputs = make_inputs(family, n_videos=1, seed=7)
+    phf.wrap(model, retain_ratio=0.3)
+    try:
+        out = model.generate(**inputs, max_new_tokens=3, do_sample=False, num_beams=2,
+                             num_return_sequences=2)
+        assert out.shape[0] == 2
+        L = inputs["input_ids"].shape[1]
+        assert torch.equal(out[:, :L], inputs["input_ids"].repeat(2, 1))
+    finally:
+        phf.unwrap(model)
+
+
+def test_unsupported_family_raises():
+    class Dummy:
+        class config:  # noqa: N801
+            model_type = "not_a_vlm"
+
+    with pytest.raises(NotImplementedError):
+        phf.wrap(Dummy())
+
+
+# ---- Qwen-specific: image fallback, mixed image + video, batched beam search ------------------
+
+
+def make_qwen_inputs(family: str, with_image: bool, with_video: bool, n_rows: int = 1, seed: int = 0):
+    g = torch.Generator().manual_seed(seed)
+    patch = 14 if family == "qwen2_5_vl" else 16
+    rows, pv, pi, vg, ig = [], [], [], [], []
+    for i in range(n_rows):
+        row = _text(4 + 2 * i, g)
+        if with_image:
+            h, w = 8, 12
+            row += [VS] + [IMG] * (h * w // 4) + [VE] + _text(2, g)
+            pi.append(torch.randn(h * w, 3 * 2 * patch * patch, generator=g))
+            ig.append([1, h, w])
+        if with_video:
+            t, h, w = 4, 8, 8
+            row += _qwen_video_tokens(family, t, h * w // 4)
+            pv.append(torch.randn(t * h * w, 3 * 2 * patch * patch, generator=g))
+            vg.append([t, h, w])
+        rows.append(row + _text(3, g))
+    extra = {}
+    if pv:
+        extra["pixel_values_videos"] = torch.cat(pv)
+        extra["video_grid_thw"] = torch.tensor(vg)
+        if family == "qwen2_5_vl":
+            extra["second_per_grid_ts"] = torch.ones(len(vg))
+    if pi:
+        extra["pixel_values"] = torch.cat(pi)
+        extra["image_grid_thw"] = torch.tensor(ig)
+    batch = _batch(rows, extra)
+    ids = batch["input_ids"]
+    batch["mm_token_type_ids"] = (ids == IMG).long() + 2 * (ids == VID).long()
+    return batch
+
+
+@pytest.fixture(scope="module", params=["qwen2_5_vl", "qwen3_vl"])
+def qwen_model(request):
+    torch.manual_seed(0)
+    return request.param, FAMILIES[request.param]().eval()
+
+
+@torch.no_grad()
+def test_qwen_image_only_uses_spatial_fallback(qwen_model):
+    family, model = qwen_model
+    inputs = make_qwen_inputs(family, with_image=True, with_video=False, n_rows=2, seed=11)
+    kw, rep = phf.prune_inputs(model, inputs, 0.4, for_generate=False)
+    assert "image" in rep.selections and "video" not in rep.selections
+    assert all(s.path == "spatial_fallback" for s in rep.selections["image"])
+    got = model(**kw).logits[:, -1]
+    ref = _reference_logits(model, family, inputs, rep.keep_mask)
+    torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4)
+    kw2, rep2 = phf.prune_inputs(model, inputs, 0.4, images="keep", for_generate=False)
+    assert rep2.visual_tokens_after == rep2.visual_tokens_before == 0
+    assert torch.equal(kw2["input_ids"], inputs["input_ids"])
+
+
+@torch.no_grad()
+def test_qwen_mixed_image_video_forward(qwen_model):
+    family, model = qwen_model
+    inputs = make_qwen_inputs(family, with_image=True, with_video=True, n_rows=2, seed=12)
+    kw, rep = phf.prune_inputs(model, inputs, 0.4, for_generate=False)  # images="auto": keep images
+    assert set(rep.selections) == {"video"}
+    assert "pixel_values" not in kw and kw["mm_encoder_outputs"].get("image") is not None
+    got = model(**kw).logits[:, -1]
+    ref = _reference_logits(model, family, inputs, rep.keep_mask)
+    torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4)
+    kw, rep = phf.prune_inputs(model, inputs, 0.4, images="fallback", for_generate=False)
+    assert set(rep.selections) == {"image", "video"}
+    got = model(**kw).logits[:, -1]
+    ref = _reference_logits(model, family, inputs, rep.keep_mask)
+    torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4)
+
+
+@torch.no_grad()
+def test_qwen_batched_beam_search(qwen_model):
+    family, model = qwen_model
+    inputs = make_qwen_inputs(family, with_image=False, with_video=True, n_rows=2, seed=13)
+    phf.wrap(model, retain_ratio=0.3)
+    try:
+        out = model.generate(**inputs, max_new_tokens=3, do_sample=False, num_beams=2)
+        L = inputs["input_ids"].shape[1]
+        assert out.shape[0] == 2 and torch.equal(out[:, :L], inputs["input_ids"])
+        mixed = make_qwen_inputs(family, with_image=True, with_video=True, n_rows=2, seed=14)
+        out = model.generate(**mixed, max_new_tokens=2, do_sample=False)
+        assert out.shape[1] == mixed["input_ids"].shape[1] + 2
+    finally:
+        phf.unwrap(model)
