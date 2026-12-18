@@ -7,8 +7,12 @@
     python examples/quickstart.py --video my_clip.mp4 --question "What is the person doing?"
 
 Prints, for the unpruned model and every retain ratio: visual tokens, prompt tokens, time to
-first token (TTFT), total generation time, and the answer.  TTFT and time include PreViC's own
-work (vision encoding, token selection) and are medians over --repeats runs.
+first token (TTFT), total generation time, peak GPU memory, each with its change against the
+unpruned run, and the answer.  TTFT and time include PreViC's own work (vision encoding, token
+selection) and are medians over --repeats runs.  Peak memory is the most `torch` allocated on
+the GPU(s) during one `generate` call, weights included; the header also prints the weights.
+KV cache is the size of the cache `generate` returns (prompt plus new tokens): the memory the
+pruned visual tokens no longer take in every decoder layer.
 """
 
 from __future__ import annotations
@@ -72,15 +76,49 @@ class FirstTokenTimer:
         pass
 
 
+def _gpu_bytes(peak):
+    if not torch.cuda.is_available():
+        return 0
+    fn = torch.cuda.max_memory_allocated if peak else torch.cuda.memory_allocated
+    return sum(fn(d) for d in range(torch.cuda.device_count()))
+
+
+def _cache_bytes(cache):
+    """Bytes held by the tensors of a transformers cache (KV, and conv/recurrent states if any)."""
+
+    seen, total = set(), 0
+
+    def visit(obj):
+        nonlocal total
+        if isinstance(obj, torch.Tensor):
+            if obj.data_ptr() not in seen:
+                seen.add(obj.data_ptr())
+                total += obj.numel() * obj.element_size()
+        elif isinstance(obj, (list, tuple)):
+            for x in obj:
+                visit(x)
+        elif isinstance(obj, dict):
+            for x in obj.values():
+                visit(x)
+
+    for layer in getattr(cache, "layers", None) or []:
+        visit(vars(layer))
+    return total
+
+
 def timed_generate(model, inputs, ratio, max_new_tokens):
+    """Return (output ids, TTFT s, total s, peak GPU bytes, KV-cache bytes) for one greedy call."""
+
     timer = FirstTokenTimer()
     _sync()
+    for d in range(torch.cuda.device_count() if torch.cuda.is_available() else 0):
+        torch.cuda.reset_peak_memory_stats(d)
     t0 = time.perf_counter()
     out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False, previc_ratio=ratio,
-                         streamer=timer)
+                         streamer=timer, return_dict_in_generate=True)
     _sync()
     t1 = time.perf_counter()
-    return out, timer.t_first - t0, t1 - t0
+    return out.sequences, timer.t_first - t0, t1 - t0, _gpu_bytes(peak=True), _cache_bytes(out.past_key_values)
 
 
 def main():
@@ -113,17 +151,20 @@ def main():
     n_prompt = inputs["input_ids"].shape[1]
     print(f"model : {args.model}")
     print(f"video : {Path(args.video).name}, {args.frames} frames {frames.shape[2]}x{frames.shape[1]}")
-    print(f"PreViC: {cfg}\n")
+    print(f"PreViC: {cfg}")
+    print(f"GPU   : {torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'none'}, "
+          f"weights {_gpu_bytes(peak=False) / 1e9:.2f} GB\n")
 
     for ratio in (None, args.ratios[0]):  # warm-up (CUDA kernels, caches) for both paths
         model.generate(**inputs, max_new_tokens=2, do_sample=False, previc_ratio=ratio)
     rows, visual_before = [], None
     for ratio in [None, *args.ratios]:
-        ttfts, totals = [], []
+        ttfts, totals, peaks = [], [], []
         for _ in range(max(1, args.repeats)):
-            out, ttft, total = timed_generate(model, inputs, ratio, args.max_new_tokens)
+            out, ttft, total, peak, kv = timed_generate(model, inputs, ratio, args.max_new_tokens)
             ttfts.append(ttft)
             totals.append(total)
+            peaks.append(peak)
         rep = model.previc_last_report
         answer = processor.batch_decode(out[:, n_prompt:], skip_special_tokens=True)[0].strip()
         if rep is not None:
@@ -131,13 +172,22 @@ def main():
         rows.append(["unpruned" if ratio is None else f"PreViC r={ratio}",
                      None if rep is None else rep.visual_tokens_after,
                      n_prompt if rep is None else rep.pruned_length,
-                     statistics.median(ttfts), statistics.median(totals), answer])
+                     statistics.median(ttfts), statistics.median(totals), max(peaks) / 1e9, kv / 1e9, answer])
     rows[0][1] = visual_before  # the unpruned visual count comes from a pruned run's report
 
-    print(f"{'setting':<14}{'visual tokens':>14}{'prompt tokens':>15}{'TTFT (s)':>10}{'time (s)':>10}")
-    for name, vis, prompt, ttft, sec, _ in rows:
-        print(f"{name:<14}{vis if vis is not None else '-':>14}{prompt:>15}{ttft:>10.3f}{sec:>10.2f}")
-    print(f"(median of {max(1, args.repeats)} runs; {args.max_new_tokens} new tokens, greedy)\n")
+    _, _, _, ttft0, sec0, mem0, kv0, _ = rows[0]
+    rel = lambda new, old: f"{100 * (new - old) / old:+.1f}%" if old else "-"
+    print(f"{'setting':<14}{'visual tokens':>14}{'prompt tokens':>15}{'TTFT (s)':>10}{'change':>8}"
+          f"{'time (s)':>10}{'change':>8}{'peak mem (GB)':>15}{'change':>16}"
+          f"{'KV cache (GB)':>15}{'change':>17}")
+    for i, (name, vis, prompt, ttft, sec, mem, kv, _) in enumerate(rows):
+        pct = (lambda new, old: "-") if i == 0 else rel
+        print(f"{name:<14}{vis if vis is not None else '-':>14}{prompt:>15}"
+              f"{ttft:>10.3f}{pct(ttft, ttft0):>8}{sec:>10.2f}{pct(sec, sec0):>8}"
+              f"{mem:>15.2f}{(f'{mem - mem0:+.2f} GB {pct(mem, mem0)}' if i else '-'):>16}"
+              f"{kv:>15.3f}{(f'{kv - kv0:+.3f} GB {pct(kv, kv0)}' if i else '-'):>17}")
+    print(f"(median time of {max(1, args.repeats)} runs, highest peak memory; {args.max_new_tokens} new tokens, "
+          "greedy; changes are against the unpruned run)\n")
     for name, *_, answer in rows:
         print(f"[{name}] {answer}")
 

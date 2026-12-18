@@ -40,19 +40,22 @@ python examples/quickstart.py        # default: Qwen/Qwen2.5-VL-7B-Instruct, 16 
 
 Output on one RTX A5000 (24 GB, bf16, greedy, 48 new tokens). `TTFT` is the time to the first
 generated token and `time` the whole `generate` call; both include PreViC's own work (vision
-encoding and token selection) and are medians of 3 runs:
+encoding and token selection) and are medians of 3 runs. `peak mem` is the most memory PyTorch
+allocated on the GPU during one call, model weights included; `KV cache` is the size of the cache
+`generate` returns (prompt plus 48 new tokens). Every `change` column is against the unpruned run:
 
 ```text
 model : Qwen/Qwen2.5-VL-7B-Instruct
 video : wild_horses.webm, 16 frames 640x360
 PreViC: PreViCConfig(n_anchors=2, anchor_share=0.3, knn=4, min_keep_per_frame=4, budget_mode='paper', ridge_eps=0.001)
+GPU   : NVIDIA RTX A5000, weights 16.63 GB
 
-setting        visual tokens  prompt tokens  TTFT (s)  time (s)
-unpruned                2392           2420     0.837      2.02
-PreViC r=0.5            1196           1224     0.646      1.83
-PreViC r=0.3             718            746     0.555      1.74
-PreViC r=0.1             239            267     0.496      1.68
-(median of 3 runs; 48 new tokens, greedy)
+setting        visual tokens  prompt tokens  TTFT (s)  change  time (s)  change  peak mem (GB)          change  KV cache (GB)           change
+unpruned                2392           2420     0.864       -      2.06       -          17.19               -          0.141                -
+PreViC r=0.5            1196           1224     0.659  -23.7%      1.85   -9.9%          17.09  -0.10 GB -0.6%          0.073 -0.069 GB -48.5%
+PreViC r=0.3             718            746     0.566  -34.5%      1.76  -14.3%          17.09  -0.10 GB -0.6%          0.045 -0.096 GB -67.9%
+PreViC r=0.1             239            267     0.508  -41.2%      1.70  -17.2%          17.09  -0.10 GB -0.6%          0.018 -0.123 GB -87.3%
+(median time of 3 runs, highest peak memory; 48 new tokens, greedy; changes are against the unpruned run)
 
 [unpruned] The video depicts a group of horses running across a vast, open landscape. The terrain is dry and sparsely vegetated with low-lying shrubs and grasses. As the horses move, they stir up dust, creating a trail
 [PreViC r=0.5] The video depicts a group of horses running across a vast, open landscape. The terrain is dry and sparsely vegetated, with patches of low-lying shrubs scattered across the ground. The horses are moving at a fast pace,
@@ -64,12 +67,12 @@ PreViC r=0.1             239            267     0.496      1.68
 <summary>Same run with <code>--model Qwen/Qwen3-VL-8B-Instruct</code></summary>
 
 ```text
-setting        visual tokens  prompt tokens  TTFT (s)  time (s)
-unpruned                1760           1843     0.504      2.44
-PreViC r=0.5             880            963     0.338      2.27
-PreViC r=0.3             528            611     0.283      2.21
-PreViC r=0.1             176            259     0.235      2.17
-(median of 3 runs; 48 new tokens, greedy)
+setting        visual tokens  prompt tokens  TTFT (s)  change  time (s)  change  peak mem (GB)          change  KV cache (GB)           change
+unpruned                1760           1843     0.518       -      2.42       -          18.20               -          0.279                -
+PreViC r=0.5             880            963     0.347  -33.0%      2.25   -6.8%          17.97  -0.23 GB -1.3%          0.149 -0.130 GB -46.6%
+PreViC r=0.3             528            611     0.289  -44.2%      2.19   -9.3%          17.97  -0.23 GB -1.3%          0.097 -0.182 GB -65.2%
+PreViC r=0.1             176            259     0.240  -53.6%      2.15  -11.1%          17.97  -0.23 GB -1.3%          0.045 -0.234 GB -83.8%
+(median time of 3 runs, highest peak memory; 48 new tokens, greedy; changes are against the unpruned run)
 
 [unpruned] A herd of horses runs across a dry, brush-filled plain. They kick up dust as they gallop, moving from right to left across the frame. The camera pans to follow their movement. As they disappear from view, a lone rider
 [PreViC r=0.5] A herd of horses runs across a dry, brush-filled plain. They kick up dust as they gallop, moving from right to left across the frame. The camera pans to follow their movement. As they disappear into the distance, a lone
@@ -78,11 +81,45 @@ PreViC r=0.1             176            259     0.235      2.17
 ```
 </details>
 
-Pruning shortens the prefill, so TTFT drops (Qwen2.5-VL-7B: 0.84 s to 0.56 s at r=0.3); the
-vision encoder still sees every frame, so that part of TTFT stays. With a 2k-token prompt on a
-desktop GPU, decoding dominates the total time; prefill and KV-cache savings grow with more
-frames, longer videos and slower (edge) devices. Every option of the script
-is listed in the next section (`python examples/quickstart.py --help`).
+Pruning shortens the prefill, so TTFT drops by 24 / 35 / 41 % (Qwen2.5-VL-7B) and 33 / 44 / 54 %
+(Qwen3-VL-8B) at r = 0.5 / 0.3 / 0.1. The vision encoder still sees every frame, so that part of
+TTFT stays. With a 2k-token prompt on a desktop GPU, decoding dominates the total time; prefill and
+KV-cache savings grow with more frames, longer videos and slower (edge) devices. Every option of
+the script is listed in the next section (`python examples/quickstart.py --help`).
+
+#### Where the memory goes
+
+For Qwen2.5-VL-7B / Qwen3-VL-8B the KV cache shrinks with the retain ratio (-68 % / -65 % at
+r=0.3), but peak memory falls by only 0.10 GB / 0.23 GB (-0.6 % / -1.3 %, weights included):
+without pruning the peak is in the language-model prefill, and with pruning it moves to the vision encoder, which PreViC does not touch. `examples/memory_profile.py`
+hooks every attention, MLP and norm module and charges each stretch of the call to the module (or
+the gap between modules) where it happened. Peak memory above the weights and inputs, in GB
+(same clip, RTX A5000):
+
+| Model | Setting | Vision encoder | PreViC selection | LLM prefill | Decode | Peak of the call |
+|---|---|---:|---:|---:|---:|---|
+| Qwen2.5-VL-7B | unpruned | 0.448 | - | **0.549** | 0.189 | prefill MLP |
+| | r=0.5 | **0.448** | 0.347 | 0.289 | 0.111 | vision attention |
+| | r=0.3 | **0.448** | 0.347 | 0.185 | 0.079 | vision attention |
+| | r=0.1 | **0.448** | 0.347 | 0.082 | 0.048 | vision attention |
+| Qwen3-VL-8B | unpruned | 0.378 | - | **0.606** | 0.359 | prefill MLP |
+| | r=0.5 | **0.378** | 0.330 | 0.323 | 0.201 | vision attention |
+| | r=0.3 | **0.378** | 0.330 | 0.211 | 0.133 | vision attention |
+| | r=0.1 | **0.378** | 0.330 | 0.095 | 0.069 | vision attention |
+
+* **Vision encoder.** Its attention layers peak at the same value at every ratio (Qwen2.5-VL: 0.08 GB
+  held plus 0.37 GB of temporary buffers for the 9,568 patches of 16 frames before the 2x2 merge),
+  since PreViC selects tokens from the encoder's output.
+* **LLM prefill.** The unpruned peak (Qwen2.5-VL) is the MLP of a decoder layer: the KV cache and hidden
+  states built so far (0.27 GB) plus the MLP's intermediate activations for all 2,420 prompt tokens
+  (0.28 GB). Both scale with the prompt length, so pruning cuts the prefill peak by 47 / 66 / 85 %.
+* **PreViC selection** (the step between the vision merger and the language model) briefly needs
+  0.20-0.28 GB of temporary memory, below the vision-encoder peak here.
+
+So the saving in peak memory is capped by the vision-encoder peak: pruning helps the peak as far
+as the language model (prefill, or a KV cache that keeps growing during long answers) is the larger
+part. Larger language models next to the same vision tower should sit further on that side; we
+have not measured them yet.
 
 ### Options and hyper-parameters
 
@@ -176,14 +213,15 @@ Face integration this applies to Qwen-family image inputs when a request has no 
 Requires `transformers>=5.18` (a family is usable only once your transformers version ships it; e.g. Qwen4 is missing from 5.20.2, the version pip resolves on Python 3.10 today). Every family below is tested with tiny random-weight models: the
 pruned forward pass must equal the unpruned sequence with the dropped tokens masked out, and
 `generate` (greedy, beam search, batches) must run end to end. On real checkpoints
-(Qwen2.5-VL-7B-Instruct, Qwen3-VL-8B-Instruct, LLaVA-OneVision-0.5B-hf, LLaVA-NeXT-Video-7B-hf,
-InternVL3-2B-hf; one 16-frame video, bf16):
+(Qwen2.5-VL-7B-Instruct, Qwen3-VL-8B-Instruct, Qwen3.5-4B, Qwen3.5-35B-A3B, LLaVA-OneVision-0.5B-hf,
+LLaVA-NeXT-Video-7B-hf, InternVL3-2B-hf; one 16-frame video, bf16):
 
 * `retain_ratio=1.0` reproduces the unpruned greedy output token for token;
-* for Qwen2.5-VL and Qwen3-VL the kept tokens are identical to the paper's research
+* for Qwen2.5-VL, Qwen3-VL and Qwen3.5 the kept tokens are identical to the paper's research
   implementation on the same visual features;
 * the pruned forward pass gives the same next-token argmax as the unpruned sequence with the
-  dropped tokens masked out;
+  dropped tokens masked out (for the hybrid Qwen3.5 models only the argmax is expected to match,
+  since their linear-attention layers do not ignore masked tokens);
 * at 0.5 / 0.3 / 0.1 the prompt shrinks from 1527 to 779 / 480 / 181 tokens (Qwen2.5-VL). Answers
   stay on topic at 0.5 and 0.3; at 0.1 small models can drift (InternVL3-2B gave an off-topic
   answer on a CLEVRER clip).
@@ -208,10 +246,10 @@ The paper's LLaVA-OneVision numbers were produced with the original LLaVA-NeXT c
 | Qwen3-VL MoE | `Qwen/Qwen3-VL-235B-A22B-Instruct` | `qwen3_vl_moe` | same architecture |
 | Qwen3.5 | `Qwen/Qwen3.5-0.8B` | `qwen3_5` | same architecture |
 | Qwen3.5 | `Qwen/Qwen3.5-2B` | `qwen3_5` | same architecture |
-| Qwen3.5 | `Qwen/Qwen3.5-4B` | `qwen3_5` | same architecture |
+| Qwen3.5 | `Qwen/Qwen3.5-4B` | `qwen3_5` | **real checkpoint** |
 | Qwen3.5 | `Qwen/Qwen3.5-9B` | `qwen3_5` | same architecture |
 | Qwen3.5 | `Qwen/Qwen3.5-27B` | `qwen3_5` | same architecture |
-| Qwen3.5 MoE | `Qwen/Qwen3.5-35B-A3B` | `qwen3_5_moe` | same architecture |
+| Qwen3.5 MoE | `Qwen/Qwen3.5-35B-A3B` | `qwen3_5_moe` | **real checkpoint** |
 | Qwen3.5 MoE | `Qwen/Qwen3.5-122B-A10B` | `qwen3_5_moe` | same architecture |
 | Qwen3.5 MoE | `Qwen/Qwen3.5-397B-A17B` | `qwen3_5_moe` | same architecture |
 | Qwen4 MoE | `Qwen/Qwen4-35B-A3B` | `qwen4_moe` | same architecture |
