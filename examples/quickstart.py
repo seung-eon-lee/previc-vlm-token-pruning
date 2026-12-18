@@ -49,10 +49,13 @@ def build_inputs(processor, frames, meta, question):
     messages = [{"role": "user", "content": [{"type": "video"}, {"type": "text", "text": question}]}]
     text = processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
     try:  # Qwen-style processors take frame metadata (timestamps); others ignore it or refuse it
-        return processor(text=[text], videos=[frames], video_metadata=[meta], do_sample_frames=False,
-                         return_tensors="pt")
+        inputs = processor(text=[text], videos=[frames], video_metadata=[meta], do_sample_frames=False,
+                           return_tensors="pt")
     except (TypeError, ValueError):
         return processor(text=[text], videos=[frames], return_tensors="pt")
+    for k in ("video_metadata", "do_sample_frames"):  # repo-code processors (Qwen4) echo these back
+        inputs.pop(k, None)
+    return inputs
 
 
 def _sync():
@@ -131,6 +134,8 @@ def main():
                     help="retain ratios to compare (fraction of visual tokens kept)")
     ap.add_argument("--max-new-tokens", type=int, default=48)
     ap.add_argument("--repeats", type=int, default=3, help="timed runs per setting (median reported)")
+    ap.add_argument("--trust-remote-code", action="store_true",
+                    help="load the processor's code from the model repo (needed by Qwen/Qwen4-35B-A3B)")
     # PreViC hyper-parameters (defaults reproduce the paper)
     ap.add_argument("--n-anchors", type=int, default=2)
     ap.add_argument("--anchor-share", type=float, default=0.3)
@@ -141,7 +146,7 @@ def main():
 
     cfg = previc.PreViCConfig(n_anchors=args.n_anchors, anchor_share=args.anchor_share, knn=args.knn,
                               min_keep_per_frame=args.min_keep_per_frame, budget_mode=args.budget_mode)
-    processor = AutoProcessor.from_pretrained(args.model)
+    processor = AutoProcessor.from_pretrained(args.model, trust_remote_code=args.trust_remote_code)
     model = AutoModelForImageTextToText.from_pretrained(args.model, dtype=torch.bfloat16, device_map="auto")
     # processor= is only needed by families that mark video frames in text (InternVL)
     model = previc.hf.wrap(model, retain_ratio=args.ratios[0], config=cfg, processor=processor)
