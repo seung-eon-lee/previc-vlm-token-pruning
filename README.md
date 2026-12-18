@@ -51,10 +51,10 @@ PreViC: PreViCConfig(n_anchors=2, anchor_share=0.3, knn=4, min_keep_per_frame=4,
 GPU   : NVIDIA RTX A5000, weights 16.63 GB
 
 setting        visual tokens  prompt tokens  TTFT (s)  change  time (s)  change  peak mem (GB)          change  KV cache (GB)           change
-unpruned                2392           2420     0.864       -      2.06       -          17.19               -          0.141                -
-PreViC r=0.5            1196           1224     0.659  -23.7%      1.85   -9.9%          17.09  -0.10 GB -0.6%          0.073 -0.069 GB -48.5%
-PreViC r=0.3             718            746     0.566  -34.5%      1.76  -14.3%          17.09  -0.10 GB -0.6%          0.045 -0.096 GB -67.9%
-PreViC r=0.1             239            267     0.508  -41.2%      1.70  -17.2%          17.09  -0.10 GB -0.6%          0.018 -0.123 GB -87.3%
+unpruned                2392           2420     0.834       -      2.03       -          17.19               -          0.141                -
+PreViC r=0.5            1196           1224     0.646  -22.6%      1.84   -9.3%          17.09  -0.10 GB -0.6%          0.073 -0.069 GB -48.5%
+PreViC r=0.3             718            746     0.559  -33.0%      1.77  -13.2%          17.09  -0.10 GB -0.6%          0.045 -0.096 GB -67.9%
+PreViC r=0.1             239            267     0.501  -39.9%      1.70  -16.3%          17.09  -0.10 GB -0.6%          0.018 -0.123 GB -87.3%
 (median time of 3 runs, highest peak memory; 48 new tokens, greedy; changes are against the unpruned run)
 
 [unpruned] The video depicts a group of horses running across a vast, open landscape. The terrain is dry and sparsely vegetated with low-lying shrubs and grasses. As the horses move, they stir up dust, creating a trail
@@ -68,10 +68,10 @@ PreViC r=0.1             239            267     0.508  -41.2%      1.70  -17.2% 
 
 ```text
 setting        visual tokens  prompt tokens  TTFT (s)  change  time (s)  change  peak mem (GB)          change  KV cache (GB)           change
-unpruned                1760           1843     0.518       -      2.42       -          18.20               -          0.279                -
-PreViC r=0.5             880            963     0.347  -33.0%      2.25   -6.8%          17.97  -0.23 GB -1.3%          0.149 -0.130 GB -46.6%
-PreViC r=0.3             528            611     0.289  -44.2%      2.19   -9.3%          17.97  -0.23 GB -1.3%          0.097 -0.182 GB -65.2%
-PreViC r=0.1             176            259     0.240  -53.6%      2.15  -11.1%          17.97  -0.23 GB -1.3%          0.045 -0.234 GB -83.8%
+unpruned                1760           1843     0.507       -      2.43       -          18.20               -          0.279                -
+PreViC r=0.5             880            963     0.341  -32.8%      2.27   -6.8%          17.97  -0.23 GB -1.3%          0.149 -0.130 GB -46.6%
+PreViC r=0.3             528            611     0.286  -43.5%      2.21   -9.1%          17.97  -0.23 GB -1.3%          0.097 -0.182 GB -65.2%
+PreViC r=0.1             176            259     0.240  -52.7%      2.17  -10.9%          17.97  -0.23 GB -1.3%          0.045 -0.234 GB -83.8%
 (median time of 3 runs, highest peak memory; 48 new tokens, greedy; changes are against the unpruned run)
 
 [unpruned] A herd of horses runs across a dry, brush-filled plain. They kick up dust as they gallop, moving from right to left across the frame. The camera pans to follow their movement. As they disappear from view, a lone rider
@@ -81,7 +81,7 @@ PreViC r=0.1             176            259     0.240  -53.6%      2.15  -11.1% 
 ```
 </details>
 
-Pruning shortens the prefill, so TTFT drops by 24 / 35 / 41 % (Qwen2.5-VL-7B) and 33 / 44 / 54 %
+Pruning shortens the prefill, so TTFT drops by 23 / 33 / 40 % (Qwen2.5-VL-7B) and 33 / 44 / 53 %
 (Qwen3-VL-8B) at r = 0.5 / 0.3 / 0.1. The vision encoder still sees every frame, so that part of
 TTFT stays. With a 2k-token prompt on a desktop GPU, decoding dominates the total time; prefill and
 KV-cache savings grow with more frames, longer videos and slower (edge) devices. Every option of
@@ -143,16 +143,29 @@ and the peak of the call follows the language model, which PreViC shrinks. Peak 
 | Qwen3-VL-8B | 64 | 1 unit per call | 2.400 | 1.270 (-1.130, -47%) | 0.815 (-1.585, -66%) | 0.716 (-1.684, -70%) |
 
 More frames alone do not help: the encoder and the prefill both grow linearly with the frames, so
-without chunking the saving stays at about 18 % (Qwen2.5-VL). With chunking it follows the kept
+without chunking the saving stays at about 18 % (Qwen2.5-VL) and the stage that sets the peak does
+not change. With chunking it follows the kept
 tokens down to r=0.3 at every length (-47 % / -66 %), and the absolute saving grows with the video
 (64 frames, r=0.3: 1.44 GB); at r=0.1 the chunked encoder and the selection step become the floor.
-With the weights included (16.6 GB for Qwen2.5-VL-7B in bf16) the percentage of total memory is
-smaller; it should be larger for long videos or quantized weights, which we have not measured yet.
+With the weights included (16.6 GB for Qwen2.5-VL-7B in bf16) the share of total GPU memory is
+smaller: at r=0.3 the peak goes from 17.19 to 16.82 GB (-2.1 %) at 16 frames and from 18.93 to
+17.49 GB (-7.6 %) at 64 frames. It should be larger with quantized weights, which we have not
+measured yet.
 
-Chunked encoding is the same computation but not bit-identical in bf16. In fp32 the features match
-the all-at-once encoder to 1e-5 (mean token cosine 1.000000); in bf16 the rounding builds up
-differently through the vision layers (Qwen2.5-VL, 16 frames: mean token cosine 0.9966, lowest
-0.66), and answers can change in wording.
+Costs of chunked encoding, measured on the same clip (16 frames, RTX A5000):
+
+* **Time.** Eight encoder calls instead of one add about 0.12 s to TTFT on Qwen2.5-VL-7B
+  (0.83 to 0.96 s unpruned) and 0.05 s on Qwen3-VL-8B. PreViC's TTFT saving stays
+  (r=0.3: -30 % / -40 % against the chunked unpruned run).
+* **bf16 rounding.** In fp32 the chunked features match the all-at-once encoder to 1e-5. In bf16
+  they drift apart layer by layer (patch embedding identical, mean token cosine 0.99999 after
+  the first block, 0.9966 at the output for Qwen2.5-VL), because different call shapes round
+  differently. Measured against the fp32 encoder, both bf16 variants are equally far off (mean
+  relative error 7.6 % for both on Qwen2.5-VL, 5.7 % / 5.8 % on Qwen3-VL), and PreViC's kept set
+  overlaps the fp32 kept set about as much (Jaccard 0.89-0.94 chunked vs 0.92-0.93 all at once at
+  r=0.5 / 0.3, Qwen2.5-VL). Generated text is not bit-identical: in our 20 profiling runs
+  (2 models, 16-64 frames, 4 settings) 10 answers changed, some in content. We have not measured
+  benchmark accuracy with chunked encoding.
 
 ### Options and hyper-parameters
 
