@@ -18,7 +18,6 @@ For forward-only use (scoring, log-likelihood) call :func:`prune_inputs` and pas
 from __future__ import annotations
 
 import functools
-import warnings
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -44,7 +43,6 @@ __all__ = [
     "supported_model_types",
 ]
 
-_PIXEL_KEYS = {"video": "pixel_values_videos", "image": "pixel_values"}
 
 
 @dataclass
@@ -61,22 +59,6 @@ class PruneReport:
     @property
     def visual_keep_ratio(self) -> float:
         return self.visual_tokens_after / max(1, self.visual_tokens_before)
-
-
-def _modalities_to_prune(adapter: Adapter, inputs: dict, images: str) -> list[str]:
-    has_video = inputs.get("pixel_values_videos") is not None
-    has_image = inputs.get("pixel_values") is not None
-    mods = ["video"] if has_video else []
-    if has_image and (images == "fallback" or (images == "auto" and not has_video)):
-        if adapter.supports_images:
-            mods.insert(0, "image")
-        elif images == "fallback" or not has_video:
-            warnings.warn(
-                f"PreViC: image token pruning is not supported for {type(adapter).__name__}; "
-                "images are passed through unpruned",
-                stacklevel=3,
-            )
-    return mods
 
 
 def _pad_id(model) -> int:
@@ -98,6 +80,7 @@ def prune_inputs(
     *,
     images: str = "auto",
     for_generate: bool = True,
+    processor=None,
 ) -> tuple[dict[str, Any], PruneReport]:
     """Return new model kwargs with PreViC applied, plus a :class:`PruneReport`.
 
@@ -110,6 +93,8 @@ def prune_inputs(
             video; ``"fallback"`` always prunes images; ``"keep"`` never does.
         for_generate: M-RoPE models get 4-row ``position_ids`` (text row + 3 rope rows) as
             ``generate`` expects; with ``False`` the 3 rope rows are returned for ``forward``.
+        processor: the model's processor; required by families that mark video frames only in
+            text (InternVL), ignored otherwise.
     """
 
     cfg = config or PreViCConfig()
@@ -125,55 +110,51 @@ def prune_inputs(
         attn = torch.ones_like(input_ids)
     report = PruneReport(input_length=seqlen)
 
-    mods = _modalities_to_prune(adapter, kw, images)
-    if not mods:
+    groups = adapter.groups(model, kw, images=images, processor=processor)
+    if not any(g.layouts is not None and any(l.prune for l in g.layouts) for g in groups):
         report.pruned_length = seqlen
         return kw, report
 
     full_pos = adapter.full_positions(model, kw) if adapter.position_kind == "mrope" else None
 
+    from .. import select
+
     drop = torch.zeros_like(input_ids, dtype=torch.bool)
     mm_outputs = dict(kw.get("mm_encoder_outputs") or {})
-    for mod in mods:
-        enc = adapter.encode(model, kw, mod)
-        layouts = adapter.video_items(model, kw, enc) if mod == "video" else adapter.image_items(model, kw, enc)
-        rows = adapter.item_rows(enc, mod)
-        if len(rows) != len(layouts):
-            raise RuntimeError(f"{mod}: {len(rows)} feature items vs {len(layouts)} layouts")
-        tid = adapter.token_id(model, mod)
-        where = (input_ids == tid).nonzero(as_tuple=False)  # row-major == placeholder order
-        need = sum(lay.n_tokens for lay in layouts)
+    for g in groups:
+        kw.pop(g.pixel_key, None)
+        if g.layouts is None:  # encoded once, passed through untouched
+            mm_outputs[g.key] = g.enc
+            continue
+        if len(g.rows) != len(g.layouts):
+            raise RuntimeError(f"{g.key}: {len(g.rows)} feature items vs {len(g.layouts)} layouts")
+        where = (input_ids == g.token_id).nonzero(as_tuple=False)  # row-major == placeholder order
+        need = sum(lay.n_tokens for lay in g.layouts)
         if where.shape[0] != need:
-            raise RuntimeError(f"{mod}: {where.shape[0]} placeholder tokens vs {need} feature rows")
-        keep_rows, sels, offset = [], [], 0
-        for r, lay in zip(rows, layouts):
-            n_content = lay.n_frames * lay.tokens_per_frame
+            raise RuntimeError(f"{g.key}: {where.shape[0]} placeholder tokens vs {need} feature rows")
+        keep_rows, offset = [], 0
+        for r, lay in zip(g.rows, g.layouts):
             if int(r.shape[0]) != lay.n_tokens:
-                raise RuntimeError(f"{mod}: item has {r.shape[0]} rows, layout says {lay.n_tokens}")
-            feats = r[:n_content].reshape(lay.n_frames, lay.tokens_per_frame, -1)
-            from .. import select
-
-            sel = select(feats, retain_ratio, cfg, backend="torch")
-            keep = sel.indices.to(r.device)
-            if lay.n_suffix:
-                keep = torch.cat([keep, torch.arange(n_content, lay.n_tokens, device=r.device)])
-            item_where = where[offset : offset + lay.n_tokens]
-            dropped = torch.ones(lay.n_tokens, dtype=torch.bool, device=device)
-            dropped[keep.to(device)] = False
-            drop[item_where[dropped, 0], item_where[dropped, 1]] = True
+                raise RuntimeError(f"{g.key}: item has {r.shape[0]} rows, layout says {lay.n_tokens}")
+            if not lay.prune:
+                keep = torch.arange(lay.n_tokens, device=r.device)
+            else:
+                n_content = lay.n_frames * lay.tokens_per_frame
+                feats = r[:n_content].reshape(lay.n_frames, lay.tokens_per_frame, -1)
+                sel = select(feats, retain_ratio, cfg, backend="torch")
+                keep = sel.indices.to(r.device)
+                if lay.n_suffix:
+                    keep = torch.cat([keep, torch.arange(n_content, lay.n_tokens, device=r.device)])
+                report.selections.setdefault(lay.kind, []).append(sel)
+                item_where = where[offset : offset + lay.n_tokens]
+                dropped = torch.ones(lay.n_tokens, dtype=torch.bool, device=device)
+                dropped[keep.to(device)] = False
+                drop[item_where[dropped, 0], item_where[dropped, 1]] = True
+                report.visual_tokens_before += lay.n_tokens
+                report.visual_tokens_after += int(keep.numel())
             keep_rows.append(keep)
-            sels.append(sel)
             offset += lay.n_tokens
-            report.visual_tokens_before += lay.n_tokens
-            report.visual_tokens_after += int(keep.numel())
-        report.selections[mod] = sels
-        mm_outputs[mod] = adapter.rebuild(enc, mod, keep_rows)
-        kw.pop(_PIXEL_KEYS[mod], None)
-    # forward() refuses raw pixels next to mm_encoder_outputs: encode the unpruned modality as is.
-    for mod, key in _PIXEL_KEYS.items():
-        if mod not in mods and kw.get(key) is not None and mm_outputs.get(mod) is None:
-            mm_outputs[mod] = adapter.encode(model, kw, mod)
-            kw.pop(key, None)
+        mm_outputs[g.key] = adapter.rebuild_group(g, keep_rows)
     kw["mm_encoder_outputs"] = mm_outputs
 
     # ---- rebuild the token sequence (left padded) -----------------------------------------------
@@ -222,10 +203,15 @@ def prune_inputs(
     return kw, report
 
 
-def _ragged_llava(kw: dict) -> bool:
-    vid = (kw.get("mm_encoder_outputs") or {}).get("video")
-    pooled = getattr(vid, "pooler_output", None)
-    return isinstance(pooled, torch.Tensor) and pooled.dim() == 3 and pooled.shape[0] == 1
+def _pseudo_item_outputs(kw: dict) -> bool:
+    """True if some pruned entry packs several items into one [1, N, D] tensor (LLaVA-OneVision
+    with unequal kept counts, InternVL): generate() cannot regroup those per batch row."""
+
+    for out in (kw.get("mm_encoder_outputs") or {}).values():
+        pooled = getattr(out, "pooler_output", None)
+        if isinstance(pooled, torch.Tensor) and pooled.dim() == 3 and pooled.shape[0] == 1:
+            return True
+    return False
 
 
 def wrap(
@@ -234,8 +220,11 @@ def wrap(
     config: PreViCConfig | None = None,
     *,
     images: str = "auto",
+    processor=None,
 ):
     """Make ``model.generate`` apply PreViC.  Returns the same model object.
+
+    ``processor`` is only needed for families that mark video frames in text (InternVL).
 
     Per call you can pass ``previc_ratio=...`` (``None`` or ``1.0`` disables pruning) to
     ``generate``.  The last :class:`PruneReport` is stored in ``model.previc_last_report``.
@@ -248,6 +237,7 @@ def wrap(
     model.previc_config = config or PreViCConfig()
     model.previc_retain_ratio = float(retain_ratio)
     model.previc_images = images
+    model.previc_processor = processor
 
     @functools.wraps(original)
     def generate(*args, previc_ratio: float | None = "default", **kwargs):
@@ -264,18 +254,19 @@ def wrap(
             return original(*args, **kwargs)
         orig_ids = kwargs["input_ids"]
         new_kwargs, report = prune_inputs(
-            model, kwargs, float(ratio), model.previc_config, images=model.previc_images
+            model, kwargs, float(ratio), model.previc_config, images=model.previc_images,
+            processor=model.previc_processor,
         )
         model.previc_last_report = report
         expand = max(int(kwargs.get("num_beams", 1) or 1), int(kwargs.get("num_return_sequences", 1) or 1))
         gc = kwargs.get("generation_config") or getattr(model, "generation_config", None)
         if gc is not None:
             expand = max(expand, int(getattr(gc, "num_beams", 1) or 1), int(getattr(gc, "num_return_sequences", 1) or 1))
-        if expand > 1 and orig_ids.shape[0] > 1 and _ragged_llava(new_kwargs):
+        if expand > 1 and orig_ids.shape[0] > 1 and _pseudo_item_outputs(new_kwargs):
             raise NotImplementedError(
-                "PreViC: videos in this batch kept different token counts, which LLaVA-OneVision "
-                "cannot expand for beam search / num_return_sequences. Use batch size 1 or "
-                "PreViCConfig(budget_mode='exact')."
+                "PreViC: for this model family, beam search / num_return_sequences with batch size > 1 "
+                "is not supported after pruning (kept-token counts differ per item). Use batch size 1"
+                " (or, for LLaVA-OneVision, PreViCConfig(budget_mode='exact'))."
             )
         out = original(*args, **new_kwargs)
         return _restore_prompt(out, orig_ids, report.pruned_length)

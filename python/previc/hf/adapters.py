@@ -15,6 +15,8 @@ An adapter answers four questions for one batch of processor outputs:
 
 from __future__ import annotations
 
+import re
+import warnings
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -28,10 +30,25 @@ class ItemLayout:
     n_frames: int
     tokens_per_frame: int
     n_suffix: int = 0  # structural tokens after the F*T content tokens (always kept)
+    kind: str = "video"  # "video" or "image" (reporting / pruning policy)
+    prune: bool = True  # False: keep every token of this item
 
     @property
     def n_tokens(self) -> int:
         return self.n_frames * self.tokens_per_frame + self.n_suffix
+
+
+@dataclass
+class Group:
+    """One ``mm_encoder_outputs`` entry: the encoder output and the items it holds, in
+    placeholder order.  ``layouts is None`` means "encoded, passed through untouched"."""
+
+    key: str  # key in mm_encoder_outputs ("video" / "image")
+    pixel_key: str  # processor key consumed by this entry
+    enc: Any
+    token_id: int
+    layouts: list[ItemLayout] | None = None
+    rows: list[torch.Tensor] | None = None  # per item [n_tokens, D]
 
 
 class Adapter:
@@ -91,11 +108,47 @@ class Adapter:
             return None
         return [ItemLayout(1, int(r.shape[0]), 0) for r in self.item_rows(enc, "image")]
 
+    # ---- grouping ----------------------------------------------------------------------------
+    def groups(self, model, inputs: dict, images: str = "auto", processor=None) -> list[Group]:
+        """Encode every visual input once and say which items PreViC may prune.
+
+        Default: ``pixel_values_videos`` -> one "video" entry, every item pruned;
+        ``pixel_values`` -> one "image" entry, pruned with the spatial fallback when the policy
+        allows it (``auto``: only if the batch has no video) and the family supports it."""
+
+        out: list[Group] = []
+        has_video = inputs.get("pixel_values_videos") is not None
+        has_image = inputs.get("pixel_values") is not None
+        if has_image:
+            enc = self.encode(model, inputs, "image")
+            g = Group("image", "pixel_values", enc, self.token_id(model, "image"))
+            want = images == "fallback" or (images == "auto" and not has_video)
+            if want and self.supports_images:
+                g.layouts = [replace(l, kind="image") for l in self.image_items(model, inputs, enc)]
+                g.rows = self.item_rows(enc, "image")
+            elif want:
+                warnings.warn(
+                    f"PreViC: image token pruning is not supported for {type(self).__name__}; "
+                    "images are passed through unpruned",
+                    stacklevel=4,
+                )
+            out.append(g)
+        if has_video:
+            enc = self.encode(model, inputs, "video")
+            g = Group("video", "pixel_values_videos", enc, self.token_id(model, "video"))
+            g.layouts = self.video_items(model, inputs, enc)
+            g.rows = self.item_rows(enc, "video")
+            out.append(g)
+        return out
+
     # ---- positions ---------------------------------------------------------------------------
     def full_positions(self, model, inputs: dict) -> torch.Tensor | None:
         return None
 
     # ---- rebuild -----------------------------------------------------------------------------
+    def rebuild_group(self, group: "Group", keep_rows: list[torch.Tensor]):
+        return self.rebuild(group.enc, group.key, keep_rows)
+
     def rebuild(self, enc, modality: str, keep_rows: list[torch.Tensor]):
         """Return a copy of ``enc`` whose per-item rows are restricted to ``keep_rows``."""
 
@@ -252,6 +305,94 @@ class LlavaNextVideoAdapter(LlavaOnevisionAdapter):
 
 
 # ------------------------------------------------------------------------------------------------
+# InternVL (1-D RoPE): videos arrive as "FrameN: <img>...</img>" image spans
+
+
+_FRAME_RE = re.compile(r"Frame\s*(\d+)\s*:")
+
+
+class InternVLAdapter(Adapter):
+    """InternVL (HF-native ``internvl``, e.g. ``OpenGVLab/InternVL3-*-hf``).
+
+    The processor flattens video frames into images: every frame becomes one 448x448 tile written
+    as ``FrameN: <img>`` + ``image_seq_length`` image tokens + ``</img>``, and everything shares
+    ``pixel_values``.  Frames are recognised from that ``FrameN:`` text, so the processor (its
+    tokenizer) must be given: ``previc.hf.wrap(model, processor=processor)``.  Images (possibly
+    several tiles) take the spatial fallback under the ``images`` policy."""
+
+    model_types = ("internvl",)
+    position_kind = "1d"
+    supports_images = True
+    LOOKBACK = 12  # tokens before a span searched for "FrameN:"
+
+    def groups(self, model, inputs, images="auto", processor=None):
+        if inputs.get("pixel_values") is None:
+            return []
+        tok = getattr(processor, "tokenizer", processor)
+        if tok is None or not hasattr(tok, "decode"):
+            raise ValueError(
+                "InternVL marks video frames only with 'FrameN:' text; pass the processor: "
+                "previc.hf.wrap(model, processor=processor) / prune_inputs(..., processor=processor)"
+            )
+        tid = self.token_id(model, "image")
+        seq = int(model.config.image_seq_length)
+        enc = self.encode(model, inputs, "image")
+        tiles = enc.pooler_output  # [n_tiles, seq, D]
+        if tiles.dim() != 3 or tiles.shape[1] != seq:
+            raise RuntimeError(f"unexpected InternVL features {tuple(tiles.shape)} (seq={seq})")
+        ids = inputs["input_ids"]
+        spans = []  # (row, start, length, frame_number or None)
+        for b in range(ids.shape[0]):
+            m = (ids[b] == tid).tolist()
+            i, L = 0, len(m)
+            while i < L:
+                if not m[i]:
+                    i += 1
+                    continue
+                j = i
+                while j < L and m[j]:
+                    j += 1
+                prev_end = spans[-1][1] + spans[-1][2] if spans and spans[-1][0] == b else 0
+                ctx = ids[b, max(prev_end, i - self.LOOKBACK) : i].tolist()
+                hit = _FRAME_RE.findall(tok.decode(ctx)) if ctx else []
+                spans.append((b, i, j - i, int(hit[-1]) if hit else None))
+                i = j
+        # group consecutive single-tile frame spans of one row into videos
+        items, cur = [], None  # each item: dict(kind, spans)
+        for sp in spans:
+            b, _, length, frame_no = sp
+            is_frame = frame_no is not None and length == seq
+            if is_frame and cur is not None and cur["row"] == b and frame_no != 1 and frame_no == cur["last"] + 1:
+                cur["spans"].append(sp)
+                cur["last"] = frame_no
+                continue
+            cur = {"kind": "video" if is_frame else "image", "row": b, "spans": [sp], "last": frame_no or 0}
+            items.append(cur)
+        n_tiles_total = sum(sp[2] // seq for sp in spans)
+        if n_tiles_total != tiles.shape[0]:
+            raise RuntimeError(f"{n_tiles_total} tiles in the prompt vs {tiles.shape[0]} encoded")
+        has_video = any(it["kind"] == "video" and len(it["spans"]) > 1 for it in items)
+        layouts, rows, t0 = [], [], 0
+        flat = tiles.reshape(-1, tiles.shape[-1])
+        for it in items:
+            n_tok = sum(sp[2] for sp in it["spans"])
+            r = flat[t0 : t0 + n_tok]
+            t0 += n_tok
+            if it["kind"] == "video" and len(it["spans"]) > 1:
+                layouts.append(ItemLayout(len(it["spans"]), seq, 0, kind="video"))
+            else:
+                prune_img = images == "fallback" or (images == "auto" and not has_video)
+                layouts.append(ItemLayout(1, n_tok, 0, kind="image", prune=prune_img))
+            rows.append(r)
+        return [Group("image", "pixel_values", enc, tid, layouts, rows)]
+
+    def rebuild_group(self, group, keep_rows):
+        kept = [r.index_select(0, k.to(r.device)) for r, k in zip(group.rows, keep_rows)]
+        # forward() masked-scatters pooler_output by element count: one pseudo-item is valid.
+        return replace_output(group.enc, pooler_output=torch.cat(kept, dim=0).unsqueeze(0))
+
+
+# ------------------------------------------------------------------------------------------------
 
 _REGISTRY: dict[str, Adapter] = {}
 
@@ -263,7 +404,8 @@ def register(adapter: Adapter) -> Adapter:
 
 
 for _a in (
-    QwenMRoPEAdapter(), Qwen3VLAdapter(), Qwen35Adapter(), LlavaOnevisionAdapter(), LlavaNextVideoAdapter()
+    QwenMRoPEAdapter(), Qwen3VLAdapter(), Qwen35Adapter(), LlavaOnevisionAdapter(), LlavaNextVideoAdapter(),
+    InternVLAdapter(),
 ):
     register(_a)
 

@@ -9,7 +9,7 @@ It ships as:
 
 | Use it from | What you get |
 |---|---|
-| **Hugging Face transformers** (experimental) | `previc.hf.wrap(model, retain_ratio=0.3)`, then `model.generate(...)` as usual (Qwen2.5-VL, Qwen3-VL, LLaVA-OneVision, LLaVA-NeXT-Video; more coming) |
+| **Hugging Face transformers** (experimental) | `previc.hf.wrap(model, retain_ratio=0.3)`, then `model.generate(...)` as usual (Qwen2-VL to Qwen4, LLaVA-OneVision, LLaVA-NeXT-Video, InternVL; more coming) |
 | **Python** | `previc.select(features, retain_ratio)` on any `[frames, tokens, dim]` tensor (torch or numpy) |
 | **C / C++** | dependency-free C99 library `libprevic` (`previc.h`, `previc.hpp`), OpenMP optional — for edge runtimes |
 | **llama.cpp** | helper for `libmtmd` video embeddings (in progress) |
@@ -94,6 +94,7 @@ is listed in the next section (`python examples/quickstart.py --help`).
 | `ridge_eps` | `PreViCConfig` | `1e-3` | 0 to 1e-1 tested (no effect) | ridge λ = max(eps, eps·mean diag(BBᵀ)) |
 | `--budget-mode` / `budget_mode` | `PreViCConfig` | `paper` | `paper`, `exact` | see [Budget modes](#budget-modes) |
 | `images` | `wrap`, `prune_inputs` | `auto` | `auto`, `fallback`, `keep` | image inputs: `auto` prunes them only when the request has no video |
+| `processor` | `wrap`, `prune_inputs` | `None` | the model's processor | needed only by InternVL (frames are marked in text) |
 | `--max-new-tokens` | quickstart | `48` | | |
 
 Sensitivity statements (A, r, k, λ) come from the paper's ablations on LLaVA-OneVision with
@@ -170,13 +171,17 @@ Face integration this applies to Qwen-family image inputs when a request has no 
 Requires `transformers>=5.18`. Every family below is tested with tiny random-weight models: the
 pruned forward pass must equal the unpruned sequence with the dropped tokens masked out, and
 `generate` (greedy, beam search, batches) must run end to end. On real checkpoints
-(Qwen2.5-VL-7B-Instruct, Qwen3-VL-8B-Instruct, LLaVA-OneVision-0.5B-hf; one 16-frame video, bf16):
+(Qwen2.5-VL-7B-Instruct, Qwen3-VL-8B-Instruct, LLaVA-OneVision-0.5B-hf, LLaVA-NeXT-Video-7B-hf,
+InternVL3-2B-hf; one 16-frame video, bf16):
 
 * `retain_ratio=1.0` reproduces the unpruned greedy output token for token;
 * for Qwen2.5-VL and Qwen3-VL the kept tokens are identical to the paper's research
   implementation on the same visual features;
-* at 0.5 / 0.3 / 0.1 the prompt shrinks from 1527 to 779 / 480 / 181 tokens (Qwen2.5-VL) and
-  the answers stay on topic.
+* the pruned forward pass gives the same next-token argmax as the unpruned sequence with the
+  dropped tokens masked out;
+* at 0.5 / 0.3 / 0.1 the prompt shrinks from 1527 to 779 / 480 / 181 tokens (Qwen2.5-VL). Answers
+  stay on topic at 0.5 and 0.3; at 0.1 small models can drift (InternVL3-2B gave an off-topic
+  answer on a CLEVRER clip).
 
 The paper's LLaVA-OneVision numbers were produced with the original LLaVA-NeXT code base; the
 `-hf` port here uses the same selector but its accuracy has not been re-measured yet.
@@ -190,9 +195,16 @@ The paper's LLaVA-OneVision numbers were produced with the original LLaVA-NeXT c
 | Qwen3-VL-MoE | `Qwen/Qwen3-VL-30B-A3B-Instruct` | `qwen3_vl_moe` | original M-RoPE ids; DeepStack | tiny model |
 | Qwen3.5 | `Qwen/Qwen3.5-27B` | `qwen3_5` | original M-RoPE ids (hybrid linear-attention LM) | tiny model |
 | Qwen4 | Qwen4 checkpoints | `qwen4` | original M-RoPE ids (hybrid linear-attention LM) | tiny model |
-| LLaVA-NeXT-Video | `llava-hf/LLaVA-NeXT-Video-7B-hf` | `llava_next_video` | compact 1-D re-index | tiny model |
+| LLaVA-NeXT-Video | `llava-hf/LLaVA-NeXT-Video-7B-hf` | `llava_next_video` | compact 1-D re-index | real checkpoint (7B) |
+| InternVL (HF format, `-hf` repos) | `OpenGVLab/InternVL3-2B-hf` (also 1B, 8B, 14B, 38B) | `internvl` | compact 1-D re-index | real checkpoint (2B) |
 
-More families (InternVL, SmolVLM2, GLM-4.1V, VideoLLaMA3) are being added.
+InternVL writes each video frame as an image (`FrameN: <img>...</img>`), so the frames can only
+be found from the text: pass the processor, `previc.hf.wrap(model, processor=processor)`.
+Multi-tile images take the spatial fallback under the same `images` policy as the Qwen family.
+Beam search / `num_return_sequences` with batch size > 1 is not supported for InternVL after
+pruning; batch size 1 works.
+
+More families (SmolVLM2, GLM-4.1V, VideoLLaMA3) are being added.
 
 ## Citation
 

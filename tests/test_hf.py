@@ -398,3 +398,97 @@ def test_hybrid_linear_attention_generate(family):
         assert model.previc_last_report.visual_tokens_after < model.previc_last_report.visual_tokens_before
     finally:
         phf.unwrap(model)
+
+
+# ---- InternVL: frames are "FrameN: <img>...</img>" image spans --------------------------------
+
+IV_START, IV_END, FR, COLON, NL = 155, 156, 160, 170, 171
+IV_SEQ = 16
+
+
+class FakeTokenizer:
+    """Just enough of a tokenizer for the adapter's "FrameN:" detection."""
+
+    names = {IV_START: "<img>", IV_END: "</img>", FR: "Frame", COLON: ":", NL: "\n",
+             **{FR + d: str(d) for d in range(1, 10)}}
+
+    def decode(self, ids):
+        return "".join(self.names.get(int(i), " w") for i in ids)
+
+
+class FakeProcessor:
+    tokenizer = FakeTokenizer()
+
+
+def _internvl():
+    cfg = transformers.InternVLConfig(
+        vision_config=dict(hidden_size=32, num_hidden_layers=2, num_attention_heads=2, intermediate_size=64,
+                           image_size=[56, 56], patch_size=[7, 7]),
+        text_config=dict(TXT, model_type="qwen2"),
+        image_token_id=IMG, image_seq_length=IV_SEQ, downsample_ratio=0.5,
+    )
+    return transformers.InternVLForConditionalGeneration(cfg)
+
+
+def make_internvl_inputs(rows_spec, seed=0):
+    """rows_spec: per row, a list of ("video", n_frames) / ("image", n_tiles)."""
+
+    g = torch.Generator().manual_seed(seed)
+    rows, n_tiles = [], 0
+    for spec in rows_spec:
+        row = _text(4, g)
+        for kind, n in spec:
+            if kind == "video":
+                for i in range(1, n + 1):
+                    row += ([NL] if i > 1 else []) + [FR, FR + i, COLON, IV_START] + [IMG] * IV_SEQ + [IV_END]
+                n_tiles += n
+            else:
+                row += [IV_START] + [IMG] * (IV_SEQ * n) + [IV_END]
+                n_tiles += n
+            row += _text(2, g)
+        rows.append(row + _text(3, g))
+    return _batch(rows, {"pixel_values": torch.randn(n_tiles, 3, 56, 56, generator=g)})
+
+
+@pytest.fixture(scope="module")
+def internvl_model():
+    torch.manual_seed(0)
+    return _internvl().eval()
+
+
+@pytest.mark.parametrize("spec,expect", [
+    ([[("video", 6)], [("video", 5)]], {"video"}),
+    ([[("image", 3)], [("image", 1), ("image", 2)]], {"image"}),
+    ([[("video", 6), ("image", 2)], [("image", 1), ("video", 4)]], {"video"}),
+])
+@torch.no_grad()
+def test_internvl_pruned_equals_masked(internvl_model, spec, expect):
+    model = internvl_model
+    inputs = make_internvl_inputs(spec, seed=len(str(spec)))
+    kw, rep = phf.prune_inputs(model, inputs, 0.4, for_generate=False, processor=FakeProcessor())
+    assert set(rep.selections) == expect
+    if "video" in expect:
+        assert all(s.path == "previc" for s in rep.selections["video"])
+    got = model(**kw).logits[:, -1]
+    ref = _reference_logits(model, "internvl", inputs, rep.keep_mask)
+    torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4)
+
+
+@torch.no_grad()
+def test_internvl_generate_and_processor_required(internvl_model):
+    model = internvl_model
+    inputs = make_internvl_inputs([[("video", 6)], [("video", 4), ("image", 2)]], seed=3)
+    with pytest.raises(ValueError, match="processor"):
+        phf.prune_inputs(model, inputs, 0.4)
+    phf.wrap(model, retain_ratio=0.3, processor=FakeProcessor())
+    try:
+        out = model.generate(**inputs, max_new_tokens=3, do_sample=False)
+        L = inputs["input_ids"].shape[1]
+        assert torch.equal(out[:, :L], inputs["input_ids"])
+        ref = _reference_logits(model, "internvl", inputs, model.previc_last_report.keep_mask)
+        assert torch.equal(out[:, L], ref.argmax(-1))
+        one = make_internvl_inputs([[("video", 5)]], seed=4)
+        out = model.generate(**one, max_new_tokens=2, do_sample=False, num_beams=2)
+        assert out.shape[1] == one["input_ids"].shape[1] + 2
+    finally:
+        phf.unwrap(model)
