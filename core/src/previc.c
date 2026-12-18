@@ -238,10 +238,11 @@ static int compute_residuals(const float *feats, int32_t row_stride, int32_t n_d
 #endif
             status = PREVIC_ERR_OOM;
         } else {
+            int32_t i; /* declared outside the loop: MSVC's OpenMP 2.0 rejects `for (int32_t i = ...)` */
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
-            for (int32_t i = 0; i < n_targets; ++i) {
+            for (i = 0; i < n_targets; ++i) {
                 const float *t = ROW(target_rows[i]);
                 if (n_pool == 0) {
                     residual[i] = sqrtf(dotf(t, t, n_dim));
