@@ -7,12 +7,14 @@
     python examples/quickstart.py --video my_clip.mp4 --question "What is the person doing?"
 
 Prints, for the unpruned model and every retain ratio: visual tokens, prompt tokens, time to
-generate, and the answer.
+first token (TTFT), total generation time, and the answer.  TTFT and time include PreViC's own
+work (vision encoding, token selection) and are medians over --repeats runs.
 """
 
 from __future__ import annotations
 
 import argparse
+import statistics
 import time
 from pathlib import Path
 
@@ -49,6 +51,38 @@ def build_inputs(processor, frames, meta, question):
         return processor(text=[text], videos=[frames], return_tensors="pt")
 
 
+def _sync():
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
+class FirstTokenTimer:
+    """A `generate` streamer that records when the first new token is ready."""
+
+    def __init__(self):
+        self.calls, self.t_first = 0, None
+
+    def put(self, value):  # 1st call: the prompt, 2nd call: the first generated token
+        self.calls += 1
+        if self.calls == 2:
+            _sync()
+            self.t_first = time.perf_counter()
+
+    def end(self):
+        pass
+
+
+def timed_generate(model, inputs, ratio, max_new_tokens):
+    timer = FirstTokenTimer()
+    _sync()
+    t0 = time.perf_counter()
+    out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False, previc_ratio=ratio,
+                         streamer=timer)
+    _sync()
+    t1 = time.perf_counter()
+    return out, timer.t_first - t0, t1 - t0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", default="Qwen/Qwen2.5-VL-7B-Instruct", help="Hugging Face model id or path")
@@ -58,6 +92,7 @@ def main():
     ap.add_argument("--ratios", type=float, nargs="+", default=[0.5, 0.3, 0.1],
                     help="retain ratios to compare (fraction of visual tokens kept)")
     ap.add_argument("--max-new-tokens", type=int, default=48)
+    ap.add_argument("--repeats", type=int, default=3, help="timed runs per setting (median reported)")
     # PreViC hyper-parameters (defaults reproduce the paper)
     ap.add_argument("--n-anchors", type=int, default=2)
     ap.add_argument("--anchor-share", type=float, default=0.3)
@@ -70,7 +105,8 @@ def main():
                               min_keep_per_frame=args.min_keep_per_frame, budget_mode=args.budget_mode)
     processor = AutoProcessor.from_pretrained(args.model)
     model = AutoModelForImageTextToText.from_pretrained(args.model, dtype=torch.bfloat16, device_map="auto")
-    model = previc.hf.wrap(model, retain_ratio=args.ratios[0], config=cfg)
+    # processor= is only needed by families that mark video frames in text (InternVL)
+    model = previc.hf.wrap(model, retain_ratio=args.ratios[0], config=cfg, processor=processor)
 
     frames, meta = read_frames(args.video, args.frames)
     inputs = build_inputs(processor, frames, meta, args.question).to(model.device)
@@ -79,29 +115,30 @@ def main():
     print(f"video : {Path(args.video).name}, {args.frames} frames {frames.shape[2]}x{frames.shape[1]}")
     print(f"PreViC: {cfg}\n")
 
-    model.generate(**inputs, max_new_tokens=1, previc_ratio=None)  # warm-up (CUDA kernels, caches)
-    rows = []
+    for ratio in (None, args.ratios[0]):  # warm-up (CUDA kernels, caches) for both paths
+        model.generate(**inputs, max_new_tokens=2, do_sample=False, previc_ratio=ratio)
+    rows, visual_before = [], None
     for ratio in [None, *args.ratios]:
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        out = model.generate(**inputs, max_new_tokens=args.max_new_tokens, do_sample=False, previc_ratio=ratio)
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
-        seconds = time.perf_counter() - t0
+        ttfts, totals = [], []
+        for _ in range(max(1, args.repeats)):
+            out, ttft, total = timed_generate(model, inputs, ratio, args.max_new_tokens)
+            ttfts.append(ttft)
+            totals.append(total)
         rep = model.previc_last_report
         answer = processor.batch_decode(out[:, n_prompt:], skip_special_tokens=True)[0].strip()
-        if rep is None:
-            visual = int((inputs["input_ids"] == previc.hf.get_adapter(model).token_id(model, "video")).sum())
-            rows.append(("unpruned", visual, n_prompt, seconds, answer))
-        else:
-            rows.append((f"PreViC r={ratio}", rep.visual_tokens_after, rep.pruned_length, seconds, answer))
+        if rep is not None:
+            visual_before = rep.visual_tokens_before
+        rows.append(["unpruned" if ratio is None else f"PreViC r={ratio}",
+                     None if rep is None else rep.visual_tokens_after,
+                     n_prompt if rep is None else rep.pruned_length,
+                     statistics.median(ttfts), statistics.median(totals), answer])
+    rows[0][1] = visual_before  # the unpruned visual count comes from a pruned run's report
 
-    print(f"{'setting':<14}{'visual tokens':>14}{'prompt tokens':>15}{'time (s)':>10}")
-    for name, vis, prompt, sec, _ in rows:
-        print(f"{name:<14}{vis:>14}{prompt:>15}{sec:>10.2f}")
-    print()
-    for name, _, _, _, answer in rows:
+    print(f"{'setting':<14}{'visual tokens':>14}{'prompt tokens':>15}{'TTFT (s)':>10}{'time (s)':>10}")
+    for name, vis, prompt, ttft, sec, _ in rows:
+        print(f"{name:<14}{vis if vis is not None else '-':>14}{prompt:>15}{ttft:>10.3f}{sec:>10.2f}")
+    print(f"(median of {max(1, args.repeats)} runs; {args.max_new_tokens} new tokens, greedy)\n")
+    for name, *_, answer in rows:
         print(f"[{name}] {answer}")
 
 

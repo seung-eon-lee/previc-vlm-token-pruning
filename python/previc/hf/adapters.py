@@ -238,11 +238,12 @@ class Qwen3VLAdapter(QwenMRoPEAdapter):
 
 
 class Qwen35Adapter(QwenMRoPEAdapter):
-    """Qwen3.5 / Qwen4: Qwen3-VL-style timestamped frames, no DeepStack.  Their language models
-    are hybrids with linear-attention (Gated DeltaNet) layers, for which removing a token is not
-    the same as masking it: pruning is still exact *removal*, which is what PreViC means."""
+    """Qwen3.5 / Qwen4 (dense and MoE): Qwen3-VL-style timestamped frames, no DeepStack.  Their
+    language models are hybrids with linear-attention (Gated DeltaNet) layers, and Qwen4-MoE adds
+    per-layer n-gram embeddings with a convolution; for these, removing a token is not the same as
+    masking it.  Pruning is exact *removal*, which is what PreViC means."""
 
-    model_types = ("qwen3_5", "qwen4")
+    model_types = ("qwen3_5", "qwen3_5_moe", "qwen4", "qwen4_moe")
 
 
 # ------------------------------------------------------------------------------------------------

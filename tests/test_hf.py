@@ -177,6 +177,31 @@ def _qwen4(layer_types):
     return transformers.Qwen4ForConditionalGeneration(cfg)
 
 
+_MOE = dict(moe_intermediate_size=32, shared_expert_intermediate_size=32, num_experts=4, num_experts_per_tok=2)
+
+
+def _qwen35_moe(layer_types):
+    cfg = transformers.Qwen3_5MoeConfig(
+        text_config=dict(_HYBRID_TXT, **_MOE, layer_types=layer_types),
+        vision_config=dict(_QWEN35_VISION),
+        image_token_id=IMG, video_token_id=VID, vision_start_token_id=VS, vision_end_token_id=VE,
+    )
+    return transformers.Qwen3_5MoeForConditionalGeneration(cfg)
+
+
+def _qwen4_moe(layer_types, ple_layer_ids=None):
+    ple = {} if not ple_layer_ids else dict(ple_layer_ids=ple_layer_ids, ple_embed_dim=32, heads_per_ngram=2,
+                                            ngram_vocab_size_base=1000, split_ngram_parts=1, eos_token_id=199)
+    cfg = transformers.Qwen4MoeConfig(
+        text_config=dict(_HYBRID_TXT, **_MOE, layer_types=layer_types, hc_count=2, hc_lowrank=8,
+                         indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=16,
+                         indexer_budget=2048, indexer_compress_ratio=4, **ple),
+        vision_config=dict(_QWEN35_VISION),
+        image_token_id=IMG, video_token_id=VID, vision_start_token_id=VS, vision_end_token_id=VE,
+    )
+    return transformers.Qwen4MoeForConditionalGeneration(cfg)
+
+
 FAMILIES = {
     "qwen2_vl": _qwen2,
     "qwen2_5_vl": _qwen25,
@@ -185,16 +210,19 @@ FAMILIES = {
     # softmax-attention-only variants: removing a token == masking it, so the equivalence holds
     "qwen3_5": lambda: _qwen35(["full_attention", "full_attention"]),
     "qwen4": lambda: _qwen4(["indexed_attention", "indexed_attention"]),
+    "qwen3_5_moe": lambda: _qwen35_moe(["full_attention", "full_attention"]),
+    "qwen4_moe": lambda: _qwen4_moe(["indexed_attention", "indexed_attention"]),
     "llava_onevision": _llava_ov,
     "llava_next_video": _llava_next_video,
 }
-QWEN_LIKE = {"qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen4"}
-TIMESTAMPED = {"qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen4"}
+QWEN_LIKE = {"qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen4", "qwen3_5_moe", "qwen4_moe"}
+TIMESTAMPED = {"qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen4", "qwen3_5_moe", "qwen4_moe"}
 PATCH = {"qwen2_vl": 14, "qwen2_5_vl": 14}
 
 
 # families newer than the installed transformers (e.g. Qwen4 on Python 3.10) are skipped
-NEEDS = {"qwen3_5": "Qwen3_5Config", "qwen4": "Qwen4Config", "internvl": "InternVLConfig"}
+NEEDS = {"qwen3_5": "Qwen3_5Config", "qwen4": "Qwen4Config", "internvl": "InternVLConfig",
+         "qwen3_5_moe": "Qwen3_5MoeConfig", "qwen4_moe": "Qwen4MoeConfig"}
 
 
 def _require(family):
@@ -391,21 +419,25 @@ def test_qwen_batched_beam_search(qwen_model):
 # ---- hybrid linear-attention language models (Qwen3.5 / Qwen4 defaults) -----------------------
 
 
-@pytest.mark.parametrize("family", ["qwen3_5", "qwen4"])
+@pytest.mark.parametrize("family", ["qwen3_5", "qwen4", "qwen3_5_moe", "qwen4_moe"])
 @torch.no_grad()
 def test_hybrid_linear_attention_generate(family):
     _require(family)
     torch.manual_seed(0)
     if family == "qwen3_5":
         model = _qwen35(["linear_attention", "full_attention"]).eval()
-    else:
+    elif family == "qwen4":
         model = _qwen4(["linear_attention", "indexed_attention"]).eval()
+    elif family == "qwen3_5_moe":
+        model = _qwen35_moe(["linear_attention", "full_attention"]).eval()
+    else:  # as in Qwen4-35B-A3B: linear attention + per-layer n-gram embeddings (PLE) on a linear layer
+        model = _qwen4_moe(["linear_attention", "indexed_attention"], ple_layer_ids=[1]).eval()
     inputs = make_inputs(family, n_videos=2, seed=21)
     kw, rep = phf.prune_inputs(model, inputs, 1.0, for_generate=False)
     torch.testing.assert_close(model(**kw).logits, model(**inputs).logits, rtol=1e-4, atol=1e-4)
     phf.wrap(model, retain_ratio=0.3)
     try:
-        out = model.generate(**inputs, max_new_tokens=3, do_sample=False)
+        out = model.generate(**inputs, max_new_tokens=3, min_new_tokens=3, do_sample=False)
         L = inputs["input_ids"].shape[1]
         assert torch.equal(out[:, :L], inputs["input_ids"]) and out.shape[1] == L + 3
         assert model.previc_last_report.visual_tokens_after < model.previc_last_report.visual_tokens_before
