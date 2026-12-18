@@ -184,6 +184,14 @@ class Qwen3VLAdapter(QwenMRoPEAdapter):
         return replace_output(enc, **fields)
 
 
+class Qwen35Adapter(QwenMRoPEAdapter):
+    """Qwen3.5 / Qwen4: Qwen3-VL-style timestamped frames, no DeepStack.  Their language models
+    are hybrids with linear-attention (Gated DeltaNet) layers, for which removing a token is not
+    the same as masking it: pruning is still exact *removal*, which is what PreViC means."""
+
+    model_types = ("qwen3_5", "qwen4")
+
+
 # ------------------------------------------------------------------------------------------------
 # LLaVA-OneVision family (1-D RoPE)
 
@@ -254,7 +262,9 @@ def register(adapter: Adapter) -> Adapter:
     return adapter
 
 
-for _a in (QwenMRoPEAdapter(), Qwen3VLAdapter(), LlavaOnevisionAdapter(), LlavaNextVideoAdapter()):
+for _a in (
+    QwenMRoPEAdapter(), Qwen3VLAdapter(), Qwen35Adapter(), LlavaOnevisionAdapter(), LlavaNextVideoAdapter()
+):
     register(_a)
 
 

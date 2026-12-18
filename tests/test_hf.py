@@ -77,7 +77,7 @@ def _text(n, g):
 
 
 def _qwen_video_tokens(family, t, hw):
-    if family == "qwen3_vl":  # Qwen3-VL: one timestamp + span per temporal cell
+    if family in TIMESTAMPED:  # Qwen3-VL and later: one timestamp + span per temporal cell
         ids = []
         for _ in range(t):
             ids += [TS, VS] + [VID] * hw + [VE]
@@ -100,9 +100,9 @@ def _batch(rows: list[list[int]], extra: dict):
 def make_inputs(family: str, n_videos: int = 1, seed: int = 0):
     g = torch.Generator().manual_seed(seed)
     rows, extra = [], {}
-    if family in ("qwen2_5_vl", "qwen3_vl"):
+    if family in QWEN_LIKE:
         t, h, w = 4, 8, 8
-        patch = 14 if family == "qwen2_5_vl" else 16
+        patch = PATCH.get(family, 16)
         hw = h * w // 4
         for i in range(n_videos):
             rows.append(_text(5 + 3 * i, g) + _qwen_video_tokens(family, t, hw) + _text(4, g))
@@ -121,12 +121,76 @@ def make_inputs(family: str, n_videos: int = 1, seed: int = 0):
     return _batch(rows, extra)
 
 
+def _qwen2():
+    cfg = transformers.Qwen2VLConfig(
+        text_config=dict(TXT, rope_parameters={"rope_type": "default", "rope_theta": 10000.0,
+                                               "mrope_section": [2, 3, 3]}),
+        vision_config=dict(depth=2, embed_dim=32, hidden_size=64, mlp_ratio=2, num_heads=2,
+                           patch_size=14, spatial_merge_size=2, temporal_patch_size=2),
+        image_token_id=IMG, video_token_id=VID, vision_start_token_id=VS, vision_end_token_id=VE,
+    )
+    return transformers.Qwen2VLForConditionalGeneration(cfg)
+
+
+def _qwen3_moe():
+    cfg = transformers.Qwen3VLMoeConfig(
+        text_config=dict(TXT, head_dim=16, num_experts=4, num_experts_per_tok=2,
+                         moe_intermediate_size=32, decoder_sparse_step=1,
+                         rope_parameters={"rope_type": "default", "rope_theta": 10000.0,
+                                          "mrope_section": [4, 2, 2], "mrope_interleaved": True}),
+        vision_config=dict(depth=2, hidden_size=32, intermediate_size=64, num_heads=2,
+                           out_hidden_size=64, patch_size=16, spatial_merge_size=2,
+                           temporal_patch_size=2, num_position_embeddings=64,
+                           deepstack_visual_indexes=[0, 1]),
+        image_token_id=IMG, video_token_id=VID, vision_start_token_id=VS, vision_end_token_id=VE,
+    )
+    return transformers.Qwen3VLMoeForConditionalGeneration(cfg)
+
+
+_HYBRID_TXT = dict(TXT, head_dim=32, linear_conv_kernel_dim=4, linear_key_head_dim=8,
+                   linear_value_head_dim=8, linear_num_key_heads=2, linear_num_value_heads=4,
+                   rope_parameters={"rope_type": "default", "rope_theta": 10000.0,
+                                    "mrope_section": [3, 3, 2], "mrope_interleaved": True,
+                                    "partial_rotary_factor": 0.5})
+_QWEN35_VISION = dict(depth=2, hidden_size=32, intermediate_size=64, num_heads=2, out_hidden_size=64,
+                      patch_size=16, spatial_merge_size=2, temporal_patch_size=2,
+                      num_position_embeddings=64)
+
+
+def _qwen35(layer_types):
+    cfg = transformers.Qwen3_5Config(
+        text_config=dict(_HYBRID_TXT, layer_types=layer_types),
+        vision_config=dict(_QWEN35_VISION),
+        image_token_id=IMG, video_token_id=VID, vision_start_token_id=VS, vision_end_token_id=VE,
+    )
+    return transformers.Qwen3_5ForConditionalGeneration(cfg)
+
+
+def _qwen4(layer_types):
+    cfg = transformers.Qwen4Config(
+        text_config=dict(_HYBRID_TXT, layer_types=layer_types, hc_count=2, hc_lowrank=8,
+                         indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=16,
+                         indexer_budget=2048, indexer_compress_ratio=4),
+        vision_config=dict(_QWEN35_VISION),
+        image_token_id=IMG, video_token_id=VID, vision_start_token_id=VS, vision_end_token_id=VE,
+    )
+    return transformers.Qwen4ForConditionalGeneration(cfg)
+
+
 FAMILIES = {
+    "qwen2_vl": _qwen2,
     "qwen2_5_vl": _qwen25,
     "qwen3_vl": _qwen3,
+    "qwen3_vl_moe": _qwen3_moe,
+    # softmax-attention-only variants: removing a token == masking it, so the equivalence holds
+    "qwen3_5": lambda: _qwen35(["full_attention", "full_attention"]),
+    "qwen4": lambda: _qwen4(["indexed_attention", "indexed_attention"]),
     "llava_onevision": _llava_ov,
     "llava_next_video": _llava_next_video,
 }
+QWEN_LIKE = {"qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen4"}
+TIMESTAMPED = {"qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen4"}
+PATCH = {"qwen2_vl": 14, "qwen2_5_vl": 14}
 
 
 @pytest.fixture(scope="module", params=sorted(FAMILIES))
@@ -228,7 +292,7 @@ def test_unsupported_family_raises():
 
 def make_qwen_inputs(family: str, with_image: bool, with_video: bool, n_rows: int = 1, seed: int = 0):
     g = torch.Generator().manual_seed(seed)
-    patch = 14 if family == "qwen2_5_vl" else 16
+    patch = PATCH.get(family, 16)
     rows, pv, pi, vg, ig = [], [], [], [], []
     for i in range(n_rows):
         row = _text(4 + 2 * i, g)
@@ -258,7 +322,7 @@ def make_qwen_inputs(family: str, with_image: bool, with_video: bool, n_rows: in
     return batch
 
 
-@pytest.fixture(scope="module", params=["qwen2_5_vl", "qwen3_vl"])
+@pytest.fixture(scope="module", params=["qwen2_5_vl", "qwen3_vl", "qwen3_5"])
 def qwen_model(request):
     torch.manual_seed(0)
     return request.param, FAMILIES[request.param]().eval()
@@ -308,5 +372,29 @@ def test_qwen_batched_beam_search(qwen_model):
         mixed = make_qwen_inputs(family, with_image=True, with_video=True, n_rows=2, seed=14)
         out = model.generate(**mixed, max_new_tokens=2, do_sample=False)
         assert out.shape[1] == mixed["input_ids"].shape[1] + 2
+    finally:
+        phf.unwrap(model)
+
+
+# ---- hybrid linear-attention language models (Qwen3.5 / Qwen4 defaults) -----------------------
+
+
+@pytest.mark.parametrize("family", ["qwen3_5", "qwen4"])
+@torch.no_grad()
+def test_hybrid_linear_attention_generate(family):
+    torch.manual_seed(0)
+    if family == "qwen3_5":
+        model = _qwen35(["linear_attention", "full_attention"]).eval()
+    else:
+        model = _qwen4(["linear_attention", "indexed_attention"]).eval()
+    inputs = make_inputs(family, n_videos=2, seed=21)
+    kw, rep = phf.prune_inputs(model, inputs, 1.0, for_generate=False)
+    torch.testing.assert_close(model(**kw).logits, model(**inputs).logits, rtol=1e-4, atol=1e-4)
+    phf.wrap(model, retain_ratio=0.3)
+    try:
+        out = model.generate(**inputs, max_new_tokens=3, do_sample=False)
+        L = inputs["input_ids"].shape[1]
+        assert torch.equal(out[:, :L], inputs["input_ids"]) and out.shape[1] == L + 3
+        assert model.previc_last_report.visual_tokens_after < model.previc_last_report.visual_tokens_before
     finally:
         phf.unwrap(model)

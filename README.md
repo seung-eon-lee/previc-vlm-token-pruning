@@ -110,13 +110,14 @@ The paper's LLaVA-OneVision numbers were produced with the original LLaVA-NeXT c
 
 | Family | `model_type` | Positions after pruning |
 |---|---|---|
-| Qwen2.5-VL | `qwen2_5_vl` | original 3-D M-RoPE ids of kept tokens |
-| Qwen3-VL | `qwen3_vl` | original M-RoPE ids; DeepStack features pruned alike |
+| Qwen2-VL, Qwen2.5-VL | `qwen2_vl`, `qwen2_5_vl` | original 3-D M-RoPE ids of kept tokens |
+| Qwen3-VL (dense, MoE) | `qwen3_vl`, `qwen3_vl_moe` | original M-RoPE ids; DeepStack features pruned alike |
+| Qwen3.5, Qwen4 | `qwen3_5`, `qwen4` | original M-RoPE ids (hybrid linear-attention LMs) |
 | LLaVA-OneVision | `llava_onevision` | compact 1-D re-index |
 | LLaVA-NeXT-Video | `llava_next_video` | compact 1-D re-index |
 
-Registered but not yet tested: `qwen2_vl`, `qwen3_vl_moe`. More families (InternVL, Qwen3.5/4,
-SmolVLM2, GLM-4.1V, VideoLLaMA3, Gemma) are being added.
+Real checkpoints so far: Qwen2.5-VL, Qwen3-VL, LLaVA-OneVision (below); the other rows are tested
+with tiny models only. More families (InternVL, SmolVLM2, GLM-4.1V, VideoLLaMA3) are being added.
 
 ## Citation
 
