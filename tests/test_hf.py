@@ -193,8 +193,19 @@ TIMESTAMPED = {"qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen4"}
 PATCH = {"qwen2_vl": 14, "qwen2_5_vl": 14}
 
 
+# families newer than the installed transformers (e.g. Qwen4 on Python 3.10) are skipped
+NEEDS = {"qwen3_5": "Qwen3_5Config", "qwen4": "Qwen4Config", "internvl": "InternVLConfig"}
+
+
+def _require(family):
+    name = NEEDS.get(family)
+    if name is not None and not hasattr(transformers, name):
+        pytest.skip(f"transformers {transformers.__version__} has no {name}")
+
+
 @pytest.fixture(scope="module", params=sorted(FAMILIES))
 def family_model(request):
+    _require(request.param)
     torch.manual_seed(0)
     model = FAMILIES[request.param]().eval()
     return request.param, model
@@ -325,6 +336,7 @@ def make_qwen_inputs(family: str, with_image: bool, with_video: bool, n_rows: in
 @pytest.fixture(scope="module", params=["qwen2_5_vl", "qwen3_vl", "qwen3_5"])
 def qwen_model(request):
     torch.manual_seed(0)
+    _require(request.param)
     return request.param, FAMILIES[request.param]().eval()
 
 
@@ -382,6 +394,7 @@ def test_qwen_batched_beam_search(qwen_model):
 @pytest.mark.parametrize("family", ["qwen3_5", "qwen4"])
 @torch.no_grad()
 def test_hybrid_linear_attention_generate(family):
+    _require(family)
     torch.manual_seed(0)
     if family == "qwen3_5":
         model = _qwen35(["linear_attention", "full_attention"]).eval()
@@ -452,6 +465,7 @@ def make_internvl_inputs(rows_spec, seed=0):
 
 @pytest.fixture(scope="module")
 def internvl_model():
+    _require("internvl")
     torch.manual_seed(0)
     return _internvl().eval()
 

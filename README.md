@@ -168,7 +168,7 @@ Face integration this applies to Qwen-family image inputs when a request has no 
 
 ## Supported models (Hugging Face, experimental)
 
-Requires `transformers>=5.18`. Every family below is tested with tiny random-weight models: the
+Requires `transformers>=5.18` (a family is usable only once your transformers version ships it; e.g. Qwen4 is missing from 5.20.2, the version pip resolves on Python 3.10 today). Every family below is tested with tiny random-weight models: the
 pruned forward pass must equal the unpruned sequence with the dropped tokens masked out, and
 `generate` (greedy, beam search, batches) must run end to end. On real checkpoints
 (Qwen2.5-VL-7B-Instruct, Qwen3-VL-8B-Instruct, LLaVA-OneVision-0.5B-hf, LLaVA-NeXT-Video-7B-hf,
