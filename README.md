@@ -96,8 +96,17 @@ Face integration this applies to Qwen-family image inputs when a request has no 
 
 Requires `transformers>=5.18`. Every family below is tested with tiny random-weight models: the
 pruned forward pass must equal the unpruned sequence with the dropped tokens masked out, and
-`generate` (greedy, beam search, batches) must run end to end. Tests on real checkpoints are in
-progress.
+`generate` (greedy, beam search, batches) must run end to end. On real checkpoints
+(Qwen2.5-VL-7B-Instruct, Qwen3-VL-8B-Instruct, LLaVA-OneVision-0.5B-hf; one 16-frame video, bf16):
+
+* `retain_ratio=1.0` reproduces the unpruned greedy output token for token;
+* for Qwen2.5-VL and Qwen3-VL the kept tokens are identical to the paper's research
+  implementation on the same visual features;
+* at 0.5 / 0.3 / 0.1 the prompt shrinks from 1527 to 779 / 480 / 181 tokens (Qwen2.5-VL) and
+  the answers stay on topic (see `examples/hf_video_generate.py`).
+
+The paper's LLaVA-OneVision numbers were produced with the original LLaVA-NeXT code base; the
+`-hf` port here uses the same selector but its accuracy has not been re-measured yet.
 
 | Family | `model_type` | Positions after pruning |
 |---|---|---|
