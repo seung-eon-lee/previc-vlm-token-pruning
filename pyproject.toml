@@ -32,8 +32,8 @@ hf = ["torch>=2.1", "transformers>=5.18"]
 test = ["pytest>=8", "torch>=2.1"]
 
 [project.urls]
-Homepage = "https://github.com/seygodin/previc-vlm-token-pruning"
-Issues = "https://github.com/seygodin/previc-vlm-token-pruning/issues"
+Homepage = "https://github.com/seung-eon-lee/previc-vlm-token-pruning"
+Issues = "https://github.com/seung-eon-lee/previc-vlm-token-pruning/issues"
 
 [tool.scikit-build]
 wheel.packages = ["python/previc"]

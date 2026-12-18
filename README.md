@@ -21,14 +21,103 @@ LLaVA-OneVision, InternVL, llama.cpp.
 ## Install
 
 ```bash
-pip install "previc[hf] @ git+https://github.com/seygodin/previc-vlm-token-pruning"
+pip install "previc[hf] @ git+https://github.com/seung-eon-lee/previc-vlm-token-pruning"
 # or, from a clone (builds the C core too)
 uv pip install ".[hf]"
 ```
 
 ## Quick start
 
-### On visual features
+The repository ships a 22-second public-domain clip ([`assets/wild_horses.webm`](assets/), U.S. BLM
+footage). `examples/quickstart.py` loads it, runs the model once unpruned and once per retain
+ratio, and prints the token counts and answers:
+
+```bash
+git clone https://github.com/seung-eon-lee/previc-vlm-token-pruning && cd previc-vlm-token-pruning
+uv pip install ".[hf]" av            # or: pip install ".[hf]" av
+python examples/quickstart.py        # default: Qwen/Qwen2.5-VL-7B-Instruct, 16 frames, ratios 0.5 0.3 0.1
+```
+
+Output on one RTX A5000 (24 GB, bf16, greedy, 48 new tokens; `time` = full `generate` call
+including PreViC):
+
+```text
+model : Qwen/Qwen2.5-VL-7B-Instruct
+video : wild_horses.webm, 16 frames 640x360
+PreViC: PreViCConfig(n_anchors=2, anchor_share=0.3, knn=4, min_keep_per_frame=4, budget_mode='paper', ridge_eps=0.001)
+
+setting        visual tokens  prompt tokens  time (s)
+unpruned                2392           2420      2.03
+PreViC r=0.5            1196           1224      1.93
+PreViC r=0.3             718            746      1.74
+PreViC r=0.1             239            267      1.69
+
+[unpruned] The video depicts a group of horses running across a vast, open landscape. The terrain is dry and sparsely vegetated with low-lying shrubs and grasses. As the horses move, they stir up dust, creating a trail
+[PreViC r=0.5] The video depicts a group of horses running across a vast, open landscape. The terrain is dry and sparsely vegetated, with patches of low-lying shrubs scattered across the ground. The horses are moving at a fast pace,
+[PreViC r=0.3] The video depicts a wide, open landscape with sparse vegetation and a few scattered bushes. In the distance, a group of wild horses is seen running across the terrain, kicking up dust as they move. The horses appear to be in motion,
+[PreViC r=0.1] The video depicts a vast, arid landscape with sparse vegetation. In the foreground, there is a person riding a horse, moving across the terrain. The rider appears to be dressed in dark clothing and is holding a long object, possibly a
+```
+
+<details>
+<summary>Same run with <code>--model Qwen/Qwen3-VL-8B-Instruct</code></summary>
+
+```text
+setting        visual tokens  prompt tokens  time (s)
+unpruned                1760           1843      2.40
+PreViC r=0.5             880            963      2.32
+PreViC r=0.3             528            611      2.18
+PreViC r=0.1             176            259      2.13
+
+[unpruned] A herd of horses runs across a dry, brush-filled plain. They kick up dust as they gallop, moving from right to left across the frame. The camera pans to follow their movement. As they disappear from view, a lone rider
+[PreViC r=0.5] A herd of horses runs across a dry, brush-filled plain. They kick up dust as they gallop, moving from right to left across the frame. The camera pans to follow their movement. As they disappear into the distance, a lone
+[PreViC r=0.3] The video opens with a wide shot of a vast, arid landscape dotted with sparse vegetation. A group of horses can be seen running across the terrain, kicking up dust as they gallop. The camera follows their movement, panning to
+[PreViC r=0.1] The video opens with a wide shot of a dry, arid landscape dotted with sparse green shrubs. A group of horses, some white and some dark, are seen running across the terrain, kicking up dust as they move. The camera
+```
+</details>
+
+On a desktop GPU with a 2k-token prompt, decoding dominates the time; the prefill and KV-cache
+savings grow with more frames, longer videos and slower (edge) devices. Every option of the script
+is listed in the next section (`python examples/quickstart.py --help`).
+
+### Options and hyper-parameters
+
+| Name | Where | Default | Candidates / range | Notes |
+|---|---|---|---|---|
+| `--model` / `model_id` | `from_pretrained` | `Qwen/Qwen2.5-VL-7B-Instruct` | any id in [Supported models](#supported-models-hugging-face-experimental) | |
+| `--video` | quickstart | `assets/wild_horses.webm` | any file PyAV can read | |
+| `--frames` | quickstart | `16` | 8 to 64 | frames sampled before the model; the paper used 16 (short videos) and 32 (long videos) |
+| `--ratios` / `retain_ratio` | `wrap`, `select` | `0.5 0.3 0.1` (quickstart), `0.3` (`wrap`) | 0.05 to 1.0; paper evaluated 0.1 to 0.8 | fraction of visual tokens kept; clamped to [0.05, 1]; `1.0` or `previc_ratio=None` disables pruning |
+| `--n-anchors` / `n_anchors` (A) | `PreViCConfig` | `2` | 1, 2, 3, 4, 8, 16 tested | number of anchor frames; frame 0 is always one |
+| `--anchor-share` / `anchor_share` (r) | `PreViCConfig` | `0.3` | 0.0 to 1.0 (0, 0.2, 0.3, 0.5, 0.7, 1.0 tested) | share of the budget spent on anchor tokens; accuracy is flat for r ≥ 0.2, r = 0 hurts |
+| `--knn` / `knn` (k) | `PreViCConfig` | `4` | 1, 2, 4, 8, 16 tested | anchor tokens used to predict each token; 4 and 8 are best |
+| `--min-keep-per-frame` | `PreViCConfig` | `4` | ≥ 0 | per-frame floor so no frame disappears |
+| `ridge_eps` | `PreViCConfig` | `1e-3` | 0 to 1e-1 tested (no effect) | ridge λ = max(eps, eps·mean diag(BBᵀ)) |
+| `--budget-mode` / `budget_mode` | `PreViCConfig` | `paper` | `paper`, `exact` | see [Budget modes](#budget-modes) |
+| `images` | `wrap`, `prune_inputs` | `auto` | `auto`, `fallback`, `keep` | image inputs: `auto` prunes them only when the request has no video |
+| `--max-new-tokens` | quickstart | `48` | | |
+
+Sensitivity statements (A, r, k, λ) come from the paper's ablations on LLaVA-OneVision with
+MVBench; the defaults reproduce the paper.
+
+### In your own code
+
+```python
+from transformers import AutoModelForImageTextToText, AutoProcessor
+import previc
+
+model_id = "Qwen/Qwen2.5-VL-7B-Instruct"
+model = AutoModelForImageTextToText.from_pretrained(model_id, dtype="auto", device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id)
+model = previc.hf.wrap(model, retain_ratio=0.3)          # optional: config=previc.PreViCConfig(...)
+
+# prompt: chat-template text with a video placeholder; frames: uint8 array [F, H, W, 3]
+# (examples/quickstart.py shows both)
+inputs = processor(text=[prompt], videos=[frames], return_tensors="pt").to(model.device)
+out = model.generate(**inputs, max_new_tokens=64)         # out keeps your original prompt ids
+print(model.previc_last_report.visual_tokens_before, "->", model.previc_last_report.visual_tokens_after)
+```
+
+On raw visual features (any model, any runtime):
 
 ```python
 import torch, previc
@@ -39,23 +128,7 @@ kept = feats.reshape(-1, 896)[sel.indices]      # [K, 896], original order
 print(sel.target_tokens, sel.realized_tokens, sel.kept_per_frame)
 ```
 
-### On a Hugging Face model
-
-```python
-from transformers import AutoModelForImageTextToText, AutoProcessor
-import previc
-
-model_id = "Qwen/Qwen2.5-VL-7B-Instruct"
-model = AutoModelForImageTextToText.from_pretrained(model_id, dtype="auto", device_map="auto")
-processor = AutoProcessor.from_pretrained(model_id)
-model = previc.hf.wrap(model, retain_ratio=0.3)          # nothing else changes
-
-inputs = processor.apply_chat_template(messages, add_generation_prompt=True,
-                                       tokenize=True, return_dict=True, return_tensors="pt")
-out = model.generate(**inputs.to(model.device), max_new_tokens=64)
-```
-
-### From C
+From C:
 
 ```c
 #include "previc.h"
@@ -103,21 +176,23 @@ pruned forward pass must equal the unpruned sequence with the dropped tokens mas
 * for Qwen2.5-VL and Qwen3-VL the kept tokens are identical to the paper's research
   implementation on the same visual features;
 * at 0.5 / 0.3 / 0.1 the prompt shrinks from 1527 to 779 / 480 / 181 tokens (Qwen2.5-VL) and
-  the answers stay on topic (see `examples/hf_video_generate.py`).
+  the answers stay on topic.
 
 The paper's LLaVA-OneVision numbers were produced with the original LLaVA-NeXT code base; the
 `-hf` port here uses the same selector but its accuracy has not been re-measured yet.
 
-| Family | `model_type` | Positions after pruning |
-|---|---|---|
-| Qwen2-VL, Qwen2.5-VL | `qwen2_vl`, `qwen2_5_vl` | original 3-D M-RoPE ids of kept tokens |
-| Qwen3-VL (dense, MoE) | `qwen3_vl`, `qwen3_vl_moe` | original M-RoPE ids; DeepStack features pruned alike |
-| Qwen3.5, Qwen4 | `qwen3_5`, `qwen4` | original M-RoPE ids (hybrid linear-attention LMs) |
-| LLaVA-OneVision | `llava_onevision` | compact 1-D re-index |
-| LLaVA-NeXT-Video | `llava_next_video` | compact 1-D re-index |
+| Family | Example `model_id` | `model_type` | Positions after pruning | Checked on |
+|---|---|---|---|---|
+| Qwen2.5-VL | `Qwen/Qwen2.5-VL-7B-Instruct` (also 3B, 32B, 72B) | `qwen2_5_vl` | original 3-D M-RoPE ids | real checkpoint |
+| Qwen3-VL | `Qwen/Qwen3-VL-8B-Instruct` (also 2B, 4B, 32B) | `qwen3_vl` | original M-RoPE ids; DeepStack features pruned alike | real checkpoint |
+| LLaVA-OneVision | `llava-hf/llava-onevision-qwen2-0.5b-ov-hf` (also 7b) | `llava_onevision` | compact 1-D re-index | real checkpoint (0.5B) |
+| Qwen2-VL | `Qwen/Qwen2-VL-7B-Instruct` | `qwen2_vl` | original 3-D M-RoPE ids | tiny model |
+| Qwen3-VL-MoE | `Qwen/Qwen3-VL-30B-A3B-Instruct` | `qwen3_vl_moe` | original M-RoPE ids; DeepStack | tiny model |
+| Qwen3.5 | `Qwen/Qwen3.5-27B` | `qwen3_5` | original M-RoPE ids (hybrid linear-attention LM) | tiny model |
+| Qwen4 | Qwen4 checkpoints | `qwen4` | original M-RoPE ids (hybrid linear-attention LM) | tiny model |
+| LLaVA-NeXT-Video | `llava-hf/LLaVA-NeXT-Video-7B-hf` | `llava_next_video` | compact 1-D re-index | tiny model |
 
-Real checkpoints so far: Qwen2.5-VL, Qwen3-VL, LLaVA-OneVision (below); the other rows are tested
-with tiny models only. More families (InternVL, SmolVLM2, GLM-4.1V, VideoLLaMA3) are being added.
+More families (InternVL, SmolVLM2, GLM-4.1V, VideoLLaMA3) are being added.
 
 ## Citation
 
