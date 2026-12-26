@@ -1,0 +1,36 @@
+name: Model request
+description: Ask for support of another video VLM
+title: "Model request: "
+labels: [model request]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: Model id on Hugging Face
+      placeholder: org/model-name
+    validations:
+      required: true
+  - type: input
+    id: model_type
+    attributes:
+      label: model_type in its config.json
+      description: If it is in the README table already, the model should work; please file a bug report if it does not.
+    validations:
+      required: true
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: Where do you run it?
+      options: ["Hugging Face transformers", "llama.cpp", "Other (say below)"]
+    validations:
+      required: true
+  - type: dropdown
+    id: help
+    attributes:
+      label: Could you help?
+      options: ["No", "I can test it on the real checkpoint", "I can write the adapter (see CONTRIBUTING.md)"]
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: Typical number of frames, resolution, hardware, trust_remote_code, ...
