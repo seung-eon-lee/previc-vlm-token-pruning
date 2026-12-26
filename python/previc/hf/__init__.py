@@ -8,7 +8,7 @@
 How it works: before ``generate`` runs, the model's own vision encoder is called once, PreViC picks
 the visual tokens to keep, the dropped placeholder tokens are removed from ``input_ids`` (and
 ``attention_mask`` / ``mm_token_type_ids``), and the kept features are handed to ``generate`` as
-``mm_encoder_outputs`` so the vision tower is not run twice.  M-RoPE models (Qwen) keep the
+``mm_encoder_outputs`` so the vision tower is not run twice.  M-RoPE models (Qwen, GLM-4V) keep the
 original 3-D position ids of the surviving tokens; 1-D RoPE models are re-indexed compactly.
 
 For forward-only use (scoring, log-likelihood) call :func:`prune_inputs` and pass the result to
@@ -64,12 +64,18 @@ class PruneReport:
 
 
 def _pad_id(model) -> int:
+    # Some configs carry a pad id outside the vocabulary (SmolVLMConfig's default is 128002).
+    vocab = getattr(model.get_input_embeddings(), "num_embeddings", None)
+
+    def usable(pid) -> bool:
+        return isinstance(pid, int) and pid >= 0 and (vocab is None or pid < vocab)
+
     for src in (getattr(model, "generation_config", None), model.config, getattr(model.config, "text_config", None)):
         pid = getattr(src, "pad_token_id", None) if src is not None else None
-        if isinstance(pid, int):
-            return pid
         if isinstance(pid, (list, tuple)) and pid:
-            return int(pid[0])
+            pid = pid[0]
+        if usable(pid):
+            return int(pid)
     return 0
 
 
@@ -96,7 +102,7 @@ def prune_inputs(
         for_generate: M-RoPE models get 4-row ``position_ids`` (text row + 3 rope rows) as
             ``generate`` expects; with ``False`` the 3 rope rows are returned for ``forward``.
         processor: the model's processor; required by families that mark video frames only in
-            text (InternVL), ignored otherwise.
+            text (InternVL, SmolVLM2), ignored otherwise.
     """
 
     cfg = config or PreViCConfig()
@@ -125,6 +131,8 @@ def prune_inputs(
     mm_outputs = dict(kw.get("mm_encoder_outputs") or {})
     for g in groups:
         kw.pop(g.pixel_key, None)
+        for k in g.drop_keys:
+            kw.pop(k, None)
         if g.layouts is None:  # encoded once, passed through untouched
             mm_outputs[g.key] = g.enc
             continue
@@ -226,7 +234,7 @@ def wrap(
 ):
     """Make ``model.generate`` apply PreViC.  Returns the same model object.
 
-    ``processor`` is only needed for families that mark video frames in text (InternVL).
+    ``processor`` is only needed for families that mark video frames in text (InternVL, SmolVLM2).
 
     Per call you can pass ``previc_ratio=...`` (``None`` or ``1.0`` disables pruning) to
     ``generate``.  The last :class:`PruneReport` is stored in ``model.previc_last_report``.

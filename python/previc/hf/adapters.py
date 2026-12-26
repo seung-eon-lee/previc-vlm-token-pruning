@@ -49,6 +49,8 @@ class Group:
     token_id: int
     layouts: list[ItemLayout] | None = None
     rows: list[torch.Tensor] | None = None  # per item [n_tokens, D]
+    batch_rows: list[int] | None = None  # per item: which row of input_ids it belongs to
+    drop_keys: tuple[str, ...] = ()  # other processor keys that no longer apply once pruned
 
 
 class Adapter:
@@ -165,6 +167,31 @@ def replace_output(enc, **fields):
         setattr(out, k, v)
         out[k] = v
     return out
+
+
+def items_to_batch_rows(input_ids: torch.Tensor, token_id: int, sizes: list[int]) -> list[int]:
+    """Row of ``input_ids`` each visual item belongs to (items are in row-major placeholder order)."""
+
+    rows = (input_ids == token_id).nonzero(as_tuple=False)[:, 0].tolist()
+    if len(rows) != sum(sizes):
+        raise RuntimeError(f"{len(rows)} placeholder tokens vs {sum(sizes)} feature rows")
+    out, start = [], 0
+    for n in sizes:
+        out.append(rows[start])
+        start += n
+    return out
+
+
+def kept_per_batch_row(group: "Group", keep_rows: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+    """One ``[K, D]`` tensor per batch row that has visual tokens.
+
+    ``generate`` repeats these entries for beam search; one entry per row keeps the placeholder
+    order right for every beam, however many items a row has."""
+
+    per_row: dict[int, list[torch.Tensor]] = {}
+    for r, k, b in zip(group.rows, keep_rows, group.batch_rows):
+        per_row.setdefault(b, []).append(r.index_select(0, k.to(r.device)))
+    return tuple(torch.cat(per_row[b], dim=0) for b in sorted(per_row))
 
 
 # ------------------------------------------------------------------------------------------------
@@ -394,6 +421,188 @@ class InternVLAdapter(Adapter):
 
 
 # ------------------------------------------------------------------------------------------------
+# GLM-4.1V / 4.5V / 4.6V (M-RoPE, timestamped frames)
+
+
+class Glm4vAdapter(QwenMRoPEAdapter):
+    """GLM-4.1V / GLM-4.6V-Flash (``glm4v``), GLM-4.5V / GLM-4.6V (``glm4v_moe``) and ``glm46v``.
+
+    A video is ``<|begin_of_image|>`` + tokens + ``<|end_of_image|>`` + timestamp per temporal cell
+    (two input frames), with 3-D position ids as in Qwen.  Video placeholders are written with the
+    *image* token id, so the model cannot tell images from videos in one call (its own forward
+    rejects such a prompt), and ``generate`` counts video placeholders with ``video_token_id``,
+    which never occurs.  The pruned features are therefore handed over under the "image" key,
+    which fills exactly the same placeholders and also works for beam search."""
+
+    model_types = ("glm4v", "glm4v_moe", "glm46v")
+
+    def token_id(self, model, modality):
+        return super().token_id(model, "image")
+
+    def groups(self, model, inputs, images="auto", processor=None):
+        if inputs.get("pixel_values") is not None and inputs.get("pixel_values_videos") is not None:
+            raise NotImplementedError(
+                "GLM-4V in transformers uses one placeholder id for images and videos and cannot take "
+                "both in one call; send images and videos in separate calls"
+            )
+        out = super().groups(model, inputs, images=images, processor=processor)
+        for g in out:
+            if g.layouts is not None:
+                g.key = "image"
+                g.batch_rows = items_to_batch_rows(
+                    inputs["input_ids"], g.token_id, [lay.n_tokens for lay in g.layouts]
+                )
+        return out
+
+    def rebuild_group(self, group, keep_rows):
+        return replace_output(group.enc, pooler_output=kept_per_batch_row(group, keep_rows))
+
+
+# ------------------------------------------------------------------------------------------------
+# VideoLLaMA3 (1-D RoPE)
+
+
+class VideoLlama3Adapter(Adapter):
+    """VideoLLaMA3 (HF-native ``video_llama_3``): ``Time t s:`` + ``(h/m)*(w/m)`` tokens per frame.
+
+    The processor has its own token compressor, on by default: it drops tokens whose pixels barely
+    changed since the previous frame, so frames reach the language model with different token
+    counts.  PreViC takes its place and needs the complete ``[F, T]`` grid: process the video with
+    ``use_token_compression=False``."""
+
+    model_types = ("video_llama_3",)
+    position_kind = "1d"
+    supports_images = True
+
+    def groups(self, model, inputs, images="auto", processor=None):
+        mask = inputs.get("video_compression_mask")
+        if inputs.get("pixel_values_videos") is not None and mask is not None and not bool(mask.all()):
+            raise NotImplementedError(
+                "VideoLLaMA3's processor already dropped video tokens with its own pixel-difference "
+                "compressor, and PreViC needs every token of every frame: call the processor with "
+                "use_token_compression=False (retain_ratio then counts from the uncompressed video)"
+            )
+        out = super().groups(model, inputs, images=images, processor=processor)
+        for g in out:
+            if g.key == "video":  # the all-true mask has the unpruned length
+                g.drop_keys = ("video_compression_mask",)
+        return out
+
+    def video_items(self, model, inputs, enc):
+        grids, merges = inputs["video_grid_thw"].tolist(), inputs["video_merge_sizes"].tolist()
+        return [ItemLayout(int(t), int(h * w // (m * m)), 0) for (t, h, w), m in zip(grids, merges)]
+
+
+# ------------------------------------------------------------------------------------------------
+# Gemma 4 (1-D RoPE)
+
+
+class Gemma4Adapter(Adapter):
+    """Gemma 4 (``gemma4``: E2B, E4B, 26B-A4B, 31B; ``gemma4_unified``: 12B).
+
+    Each frame is ``mm:ss <boi>`` + soft tokens + ``<eoi>``; all frames of a video have the same
+    number of soft tokens.  The larger models let the vision tokens of one frame attend to each
+    other in the sliding-window layers; after pruning that holds among the kept tokens.  Sliding
+    windows are counted in tokens, so after pruning a window reaches further back in the video
+    (tokens are removed, not masked)."""
+
+    model_types = ("gemma4", "gemma4_unified")
+    position_kind = "1d"
+    supports_images = True
+
+    def video_items(self, model, inputs, enc):
+        if inputs.get("num_frames_per_video") is None:
+            raise ValueError(
+                "num_frames_per_video missing: pass the full output of the Gemma 4 processor (transformers >= 5.19)"
+            )
+        n_patches = (inputs["video_position_ids"] != -1).all(dim=-1).sum(dim=-1)
+        n_frames = [int(n) for n in inputs["num_frames_per_video"]]
+        out = []
+        for f, rows, frames in zip(n_frames, self.item_rows(enc, "video"), n_patches.split(n_frames)):
+            n = int(rows.shape[0])
+            if n % f or bool((frames != frames[0]).any()):
+                raise NotImplementedError("PreViC needs the same number of tokens in every frame of a video")
+            out.append(ItemLayout(f, n // f, 0))
+        return out
+
+
+# ------------------------------------------------------------------------------------------------
+# SmolVLM2 (1-D RoPE): videos arrive as "Frame from mm:ss:" image spans
+
+
+_TAG_RE = re.compile(r"<[^<>]*>")
+_SMOL_FRAME_RE = re.compile(r"Frame from \d+:\d+:\s*$")
+_SMOL_NEXT_FRAME_RE = re.compile(r"\s*Frame from \d+:\d+:\s*")
+
+
+class SmolVLMAdapter(Adapter):
+    """SmolVLM2 (``smolvlm``).
+
+    Video frames and images share ``pixel_values`` and the image token.  A frame is one
+    ``image_seq_len``-token span introduced by ``Frame from mm:ss:``; a large image is split into
+    tiles, one span each.  Frames are recognised from that text, so the processor (its tokenizer)
+    must be given: ``previc.hf.wrap(model, processor=processor)``.  Image tiles take the spatial
+    fallback, tile by tile, under the ``images`` policy."""
+
+    model_types = ("smolvlm",)
+    position_kind = "1d"
+    supports_images = True
+    LOOKBACK = 32  # tokens before a span searched for the timestamp text
+
+    def groups(self, model, inputs, images="auto", processor=None):
+        if inputs.get("pixel_values") is None:
+            return []
+        tok = getattr(processor, "tokenizer", processor)
+        if tok is None or not hasattr(tok, "decode"):
+            raise ValueError(
+                "SmolVLM2 marks video frames only with 'Frame from mm:ss:' text; pass the processor: "
+                "previc.hf.wrap(model, processor=processor) / prune_inputs(..., processor=processor)"
+            )
+        base = self.base_model(model)
+        if hasattr(base, "inputs_merger"):  # up to 5.20: only fills whole blocks of image tokens
+            raise NotImplementedError("PreViC on SmolVLM2 needs transformers >= 5.21")
+        tid = self.token_id(model, "image")
+        seq = int(base.image_seq_len)
+        enc = self.encode(model, inputs, "image")
+        flat = torch.cat(list(enc.pooler_output), dim=0)  # one entry per batch row
+        ids = inputs["input_ids"]
+        items: list[dict] = []  # kind, row, n spans
+        for b in range(ids.shape[0]):
+            where = (ids[b] == tid).nonzero(as_tuple=True)[0]
+            n = int(where.numel())
+            if n % seq or (n and bool((where.view(-1, seq)[:, -1] - where.view(-1, seq)[:, 0] != seq - 1).any())):
+                raise RuntimeError(f"SmolVLM2 image spans are not {seq} consecutive tokens")
+            prev_end, cur = 0, None
+            for start in where[::seq].tolist():
+                text = _TAG_RE.sub("", tok.decode(ids[b, max(prev_end, start - self.LOOKBACK) : start].tolist()))
+                if cur is not None and start - prev_end <= self.LOOKBACK and _SMOL_NEXT_FRAME_RE.fullmatch(text):
+                    cur["n"] += 1  # nothing but the next timestamp since the last frame
+                else:
+                    is_frame = _SMOL_FRAME_RE.search(text) is not None
+                    items.append({"kind": "video" if is_frame else "image", "row": b, "n": 1})
+                    cur = items[-1] if is_frame else None
+                prev_end = start + seq
+        if sum(it["n"] for it in items) * seq != flat.shape[0]:
+            raise RuntimeError(f"{sum(it['n'] for it in items)} image spans vs {flat.shape[0]} feature rows")
+        has_video = any(it["kind"] == "video" for it in items)
+        prune_img = images == "fallback" or (images == "auto" and not has_video)
+        layouts = [
+            ItemLayout(it["n"], seq, 0, kind=it["kind"], prune=it["kind"] == "video" or prune_img) for it in items
+        ]
+        return [
+            Group(
+                "image", "pixel_values", enc, tid, layouts,
+                rows=list(flat.split([lay.n_tokens for lay in layouts])),
+                batch_rows=[it["row"] for it in items],
+                drop_keys=("pixel_attention_mask",),
+            )
+        ]
+
+    def rebuild_group(self, group, keep_rows):
+        return replace_output(group.enc, pooler_output=list(kept_per_batch_row(group, keep_rows)))
+
+
+# ------------------------------------------------------------------------------------------------
 
 _REGISTRY: dict[str, Adapter] = {}
 
@@ -406,7 +615,7 @@ def register(adapter: Adapter) -> Adapter:
 
 for _a in (
     QwenMRoPEAdapter(), Qwen3VLAdapter(), Qwen35Adapter(), LlavaOnevisionAdapter(), LlavaNextVideoAdapter(),
-    InternVLAdapter(),
+    InternVLAdapter(), Glm4vAdapter(), VideoLlama3Adapter(), Gemma4Adapter(), SmolVLMAdapter(),
 ):
     register(_a)
 
