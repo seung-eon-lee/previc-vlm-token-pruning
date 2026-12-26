@@ -19,7 +19,11 @@ target_include_directories(previc PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/core/include>
   $<INSTALL_INTERFACE:include>)
 target_compile_definitions(previc PRIVATE PREVIC_BUILD_SHARED)
-set_target_properties(previc PROPERTIES C_VISIBILITY_PRESET hidden VERSION ${PROJECT_VERSION} SOVERSION 0)
+set_target_properties(previc PROPERTIES C_VISIBILITY_PRESET hidden)
+if(NOT PREVIC_PYTHON)
+  # Wheels cannot store the libprevic.so -> .so.0 -> .so.0.1.0 symlinks; they would hold 3 copies.
+  set_target_properties(previc PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION 0)
+endif()
 if(NOT MSVC)
   target_link_libraries(previc PRIVATE m)
   target_compile_options(previc PRIVATE -Wall -Wextra -O3)

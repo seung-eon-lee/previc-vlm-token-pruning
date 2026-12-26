@@ -1,28 +1,45 @@
 [build-system]
-requires = ["scikit-build-core>=0.10"]
+requires = ["scikit-build-core>=1.0"]
 build-backend = "scikit_build_core.build"
 
 [project]
 name = "previc"
 version = "0.1.0"
-description = "PreViC: training-free visual token pruning for video VLMs (Hugging Face transformers, C/C++, llama.cpp)"
-readme = "README.md"
+description = "PreViC: training-free visual token pruning for video vision-language models (Hugging Face transformers, Python, C/C++)"
+dynamic = ["readme"]  # README.md with absolute links, see [tool.hatch...] below
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.10"
-authors = [{ name = "Seungeon Lee" }]
+authors = [
+  { name = "Seungeon Lee" },
+  { name = "Sang-Chul Lee" },
+  { name = "Hwanjo Yu" },
+]
 keywords = [
-  "vlm", "video-llm", "token-pruning", "visual-token-pruning", "token-compression",
-  "multimodal", "efficient-inference", "edge-ai", "transformers", "llama.cpp",
-  "qwen2.5-vl", "qwen3-vl", "llava-onevision", "internvl",
+  "vlm", "vision-language-model", "video-llm", "video-understanding", "mllm", "multimodal",
+  "token-pruning", "visual-token-pruning", "token-compression", "token-reduction",
+  "efficient-inference", "kv-cache", "training-free", "long-video", "edge-ai",
+  "transformers", "llama.cpp", "qwen2.5-vl", "qwen3-vl", "llava-onevision", "internvl",
 ]
 classifiers = [
-  "Programming Language :: Python :: 3",
-  "Programming Language :: C",
-  "Programming Language :: C++",
-  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Development Status :: 4 - Beta",
+  "Environment :: GPU :: NVIDIA CUDA",
   "Intended Audience :: Developers",
   "Intended Audience :: Science/Research",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: C",
+  "Programming Language :: C++",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Multimedia :: Video",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Scientific/Engineering :: Image Recognition",
+  "Topic :: Software Development :: Embedded Systems",
 ]
 dependencies = ["numpy>=1.24"]
 
@@ -33,14 +50,79 @@ test = ["pytest>=8", "torch>=2.1"]
 
 [project.urls]
 Homepage = "https://github.com/seung-eon-lee/previc-vlm-token-pruning"
+Source = "https://github.com/seung-eon-lee/previc-vlm-token-pruning"
 Issues = "https://github.com/seung-eon-lee/previc-vlm-token-pruning/issues"
+Changelog = "https://github.com/seung-eon-lee/previc-vlm-token-pruning/blob/main/CHANGELOG.md"
 
 [tool.scikit-build]
 wheel.packages = ["python/previc"]
 wheel.py-api = "py3"
 cmake.define = { PREVIC_PYTHON = "ON", PREVIC_BUILD_TESTS = "OFF" }
 cmake.build-type = "Release"
-sdist.exclude = ["integrations/**/build", "**/__pycache__"]
+sdist.exclude = [".github", "integrations/**/build", "**/__pycache__"]
+
+# PyPI shows the README on its own page, where repository-relative links and "#section" links are
+# dead. Rewrite them to GitHub at build time (pinned to the release tag); README.md stays as it is.
+[[tool.dynamic-metadata]]
+provider = "scikit_build_core.metadata.fancy_pypi_readme"
+
+[tool.hatch.metadata.hooks.fancy-pypi-readme]
+content-type = "text/markdown"
+fragments = [{ path = "README.md" }]
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]  # ![alt](relative)
+pattern = '!\[([^\]]*)\]\((?!https?://|data:)(?:\./)?([^)\s]+)\)'
+replacement = '![\1](https://raw.githubusercontent.com/seung-eon-lee/previc-vlm-token-pruning/v$HFPR_VERSION/\2)'
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]  # <img src="relative">, <source srcset="relative">
+pattern = '\b(src|srcset)="(?!https?://|data:)(?:\./)?([^"]+)"'
+replacement = '\1="https://raw.githubusercontent.com/seung-eon-lee/previc-vlm-token-pruning/v$HFPR_VERSION/\2"'
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]  # [text](#section)
+pattern = '\]\(#([^)\s]+)\)'
+replacement = '](https://github.com/seung-eon-lee/previc-vlm-token-pruning/blob/v$HFPR_VERSION/README.md#\1)'
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]  # [text](relative/path)
+pattern = '\]\((?!https?://|mailto:|#)(?:\./)?([^)\s]+)\)'
+replacement = '](https://github.com/seung-eon-lee/previc-vlm-token-pruning/blob/v$HFPR_VERSION/\1)'
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]  # <a href="#section">
+pattern = '\bhref="#([^"]+)"'
+replacement = 'href="https://github.com/seung-eon-lee/previc-vlm-token-pruning/blob/v$HFPR_VERSION/README.md#\1"'
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]  # <a href="relative/path">
+pattern = '\bhref="(?!https?://|mailto:|#)(?:\./)?([^"]+)"'
+replacement = 'href="https://github.com/seung-eon-lee/previc-vlm-token-pruning/blob/v$HFPR_VERSION/\1"'
+
+# Release wheels (.github/workflows/release.yml). The package holds a plain shared library loaded
+# with ctypes, so one py3-none-<platform> wheel serves every Python 3: cibuildwheel builds it for
+# the first Python below and reuses it for the second, where it only runs the tests.
+#
+# OpenMP (it only affects the C core, i.e. numpy inputs; torch tensors never use it):
+#   Linux    on; auditwheel copies libgomp into the wheel, as scikit-learn and PyTorch do.
+#   macOS    off; a second libomp next to the one PyTorch ships can abort the process
+#            ("OMP: Error #15"), and Homebrew's libomp would raise the minimum macOS version.
+#   Windows  off, with the C runtime linked statically: the DLL needs nothing but Windows itself.
+#            (delvewheel looks only at .pyd files by default, so it would silently leave out the
+#            OpenMP DLL that a ctypes library needs.)
+# A source build (pip install --no-binary previc previc) uses OpenMP wherever CMake finds it.
+[tool.cibuildwheel]
+build = ["cp310-*", "cp314-*"]
+skip = ["*-musllinux_*"]
+test-requires = ["pytest"]
+test-command = "python -m pytest {project}/tests/test_native.py"
+
+[tool.cibuildwheel.macos]
+config-settings = { "cmake.define.PREVIC_OPENMP" = "OFF" }
+
+[tool.cibuildwheel.windows]
+config-settings = { "cmake.define.PREVIC_OPENMP" = "OFF", "cmake.define.CMAKE_MSVC_RUNTIME_LIBRARY" = "MultiThreaded" }
+
+# On the newer Python also compare the wheel with the PyTorch backend (no PyTorch for Intel Macs).
+[[tool.cibuildwheel.overrides]]
+select = ["cp314-manylinux_*", "cp314-macosx_arm64", "cp314-win_amd64"]
+before-test = "pip install torch --index-url https://download.pytorch.org/whl/cpu"
+test-command = "python -m pytest {project}/tests/test_native.py {project}/tests/test_core.py"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

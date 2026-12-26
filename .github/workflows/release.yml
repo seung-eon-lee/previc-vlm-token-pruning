@@ -1,0 +1,129 @@
+# Builds the sdist and the wheels, tests each wheel, and publishes to PyPI.
+#
+#   tag vX.Y.Z pushed      build, test, publish (PyPI Trusted Publishing, no token stored anywhere)
+#   workflow_dispatch      dry run: build and test only; files are attached to the run as "dist"
+#   pull_request           same dry run, when the build itself changes
+#
+# Wheel settings (Python versions, tests, OpenMP policy) are in pyproject.toml, [tool.cibuildwheel].
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - pyproject.toml
+      - CMakeLists.txt
+      - "core/**"
+      - python/previc/_native.py
+      - tests/test_native.py
+      - .github/workflows/release.yml
+      - .github/scripts/check_release.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  sdist:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Version strings agree
+        run: python3 .github/scripts/check_release.py versions
+      - name: Tag matches the version and has a changelog entry
+        if: github.ref_type == 'tag'
+        run: python3 .github/scripts/check_release.py versions "$GITHUB_REF_NAME"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Build sdist
+        run: uv build --sdist
+      - name: Install the sdist and test it
+        run: |
+          uv venv --python 3.12 /tmp/venv
+          uv pip install --python /tmp/venv pytest dist/*.tar.gz
+          cp -r tests /tmp/tests
+          cd /tmp/tests
+          /tmp/venv/bin/python -m pytest test_native.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: part-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  wheel:
+    name: wheel (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, runner: ubuntu-latest, archs: x86_64 }
+          - { name: linux-aarch64, runner: ubuntu-24.04-arm, archs: aarch64 }
+          - { name: macos-arm64, runner: macos-latest, archs: arm64 }
+          - { name: macos-x86_64, runner: macos-15-intel, archs: x86_64 }
+          - { name: windows-x64, runner: windows-latest, archs: AMD64 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93 # v4.4.0
+        env:
+          CIBW_ARCHS: ${{ matrix.archs }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: part-${{ matrix.name }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+
+  check:
+    needs: [sdist, wheel]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: part-*
+          path: dist
+          merge-multiple: true
+      - name: Files, names and bundled libraries
+        run: python3 .github/scripts/check_release.py dist dist --all
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Metadata and README render on PyPI
+        run: uvx twine check --strict dist/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: check
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/project/previc/
+    permissions:
+      id-token: write # exchanged for a short-lived PyPI token; nothing else is granted
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
