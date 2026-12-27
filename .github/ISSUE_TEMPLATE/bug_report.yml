@@ -1,0 +1,40 @@
+name: Bug report
+description: Something fails or gives a wrong result
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you expected and what you got, with the full traceback if there is one.
+    validations:
+      required: true
+  - type: textarea
+    id: code
+    attributes:
+      label: Code to reproduce
+      description: The shortest script that shows it. `examples/quickstart.py` with your model id is a good start.
+      render: python
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      placeholder: Qwen/Qwen2.5-VL-7B-Instruct, or "none" for previc.select / the C library
+  - type: dropdown
+    id: unpruned
+    attributes:
+      label: Does it also happen without PreViC (or with retain_ratio=1.0)?
+      options: ["Not tried", "No, only with pruning", "Yes"]
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: |
+        Output of
+        `python -c "import platform, previc, numpy; from previc import _native; print(platform.platform(), platform.python_version(), 'previc', previc.__version__, 'numpy', numpy.__version__, 'native', _native.available())"`
+        and `pip list | grep -iE "torch|transformers"`, plus the GPU if you use one.
+      render: text
+    validations:
+      required: true

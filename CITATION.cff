@@ -1,0 +1,36 @@
+cff-version: 1.2.0
+message: "If you use PreViC, please cite the paper."
+type: software
+title: "PreViC: Predictive Visual Compression"
+abstract: >-
+  PreViC is a training-free visual token pruning method for video vision-language models. It keeps
+  the visual tokens that cannot be predicted from a few anchor frames and drops the rest before
+  they reach the language model.
+version: "0.1.0"
+license: Apache-2.0
+repository-code: "https://github.com/seung-eon-lee/previc-vlm-token-pruning"
+keywords:
+  - visual token pruning
+  - video vision-language models
+  - efficient inference
+authors:
+  - given-names: Seungeon
+    family-names: Lee
+  - given-names: Sang-Chul
+    family-names: Lee
+  - given-names: Hwanjo
+    family-names: Yu
+preferred-citation:
+  type: conference-paper
+  title: "PreViC: Predictive Visual Compression for Video Vision-Language Models"
+  authors:
+    - given-names: Seungeon
+      family-names: Lee
+    - given-names: Sang-Chul
+      family-names: Lee
+    - given-names: Hwanjo
+      family-names: Yu
+  collection-title: "International Conference on Learning Representations (ICLR)"
+  conference:
+    name: "International Conference on Learning Representations (ICLR)"
+  year: 2027
