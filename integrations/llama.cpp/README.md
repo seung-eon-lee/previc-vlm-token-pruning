@@ -101,7 +101,7 @@ These are refused with a message, before anything is decoded (`PREVIC_MTMD_REFUS
 * prompts with audio, and encoder-decoder language models;
 * models that decode images with a non-causal mask (Gemma 3);
 * other position layouts (HunyuanOCR, for example);
-* frames that llama.cpp cuts into several tiles. SmolVLM2 always does this. InternVL does it for
+* frames that llama.cpp cuts into several tiles. SmolVLM2 did this at every size tried here. InternVL does it for
   frames larger than one tile: resize them to at most 448x448 first;
 * videos whose frames have different token grids.
 
