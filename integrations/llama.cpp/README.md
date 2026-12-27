@@ -207,7 +207,8 @@ On the commit above, CPU and CUDA:
 
 * **r = 1 gives the same token ids as `mtmd_helper_eval_chunks()`** (48 greedy tokens or up to the end of the
   answer) for Qwen3-VL-2B, Qwen2.5-VL-7B and InternVL3-1B, and for Qwen3-VL-4B on CUDA (default batches).
-* **The kept indices equal `previc.select`** (torch and C backends) on the dumped embeddings, at every ratio run.
+* **The kept indices equal `previc.select`** (torch and C backends) on the dumped embeddings of
+  Qwen3-VL-2B, Qwen2.5-VL-7B and InternVL3-1B, at every ratio run.
 * **Positions:** the logits after a pruned prompt are bit-identical to those of a reference that copies the
   same rows one by one with libmtmd's `mtmd_batch_transfer_output()`.
 * **Refusals:** each case in the list above except encoder-decoder models was provoked and left the KV cache empty.
