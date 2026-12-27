@@ -38,8 +38,11 @@ curl -LO https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct-GGUF/resolve/main/mmpr
 cd ..
 ./build-llama/bin/previc-mtmd-example \
     -m models/Qwen3VL-2B-Instruct-Q4_K_M.gguf --mmproj models/mmproj-Qwen3VL-2B-Instruct-F16.gguf \
-    --video assets/wild_horses.webm -r 0.5,0.3 -t 8
+    --video assets/wild_horses.webm -r 0.5,0.3 -t 8 --repeat 1
 ```
+
+On 8 CPU threads each run takes about a minute (45 frames; there is one warm-up run per setting). On an
+RTX A5000 it takes about a second.
 
 `-r` is the fraction of video tokens to keep. The run marked `stock helper` is the unmodified
 `mtmd_helper_eval_chunks()`. Give frames as images with `--image f0.png --image f1.png ... --fps F`
@@ -79,8 +82,8 @@ the stock helper. Qwen-VL prompts have text between the frames, so 16 frames alr
 and with few kept tokens per frame the calls themselves cost more than the tokens. With
 `merge_batches` text and kept tokens share batches. This is faster, most of all on a GPU, but
 llama.cpp's results depend on how the prompt is split into batches, so answers can be worded
-differently from the default (also at ratio 1). In the tests here the logits moved by about as much as
-they do when `n_batch` alone is changed. Models that do not accept such batches fall back to
+differently from the default (also at ratio 1). In the tests here the largest
+change of a logit was 0.5 to 2.2 (the logits span about 30), similar to what changing `n_batch` alone does. Models that do not accept such batches fall back to
 the default.
 
 ## What is supported
