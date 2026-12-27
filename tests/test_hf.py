@@ -97,7 +97,57 @@ def _batch(rows: list[list[int]], extra: dict):
     return out
 
 
+def make_timestamped_inputs(family: str, videos_per_row: list[int], seed: int = 0, kind: str = "video"):
+    """GLM-4V, VideoLLaMA3 and Gemma 4: every frame is a span of 16 tokens between text tokens.
+    ``kind="image"`` writes the same grids as one-frame images."""
+
+    g = torch.Generator().manual_seed(seed)
+    video, frames, hw = kind == "video", 5 if kind == "video" else 1, 16
+    tok = IMG if family in GLM or not video else VID
+    rows = []
+    for i, n in enumerate(videos_per_row):
+        row = _text(5 + 3 * i, g)
+        for _ in range(n):
+            row += [GVS] if family in GLM and video else []
+            for _ in range(frames):
+                if family in GLM:
+                    row += [GIS] + [tok] * hw + [GIE] + (_text(2, g) if video else [])
+                elif family in GEMMA4:
+                    row += _text(2, g) + [VS] + [tok] * hw + [VE]
+                else:
+                    row += _text(3, g) + [tok] * hw
+            row += ([GVE] if family in GLM and video else []) + _text(2, g)
+        rows.append(row + _text(4, g))
+    batch, n = _batch(rows, {}), sum(videos_per_row)
+    pixels, what = ("pixel_values_videos", "video") if video else ("pixel_values", "image")
+    if family in GEMMA4:
+        k = 1 if family == "gemma4_unified" else 2  # patches pooled per side by the vision tower
+        side, pad = 4 * k, 4 * k * k
+        pos = torch.stack(torch.meshgrid(torch.arange(side), torch.arange(side), indexing="xy"), -1).reshape(-1, 2)
+        pos = torch.cat([pos, torch.full((pad, 2), -1)])  # padding patches, as the processor adds
+        dim = 3 * (8 if family == "gemma4_unified" else 4) ** 2
+        px = torch.rand(n * frames, side * side + pad, dim, generator=g)
+        px[:, side * side:] = 0
+        batch[pixels] = px
+        batch[f"{what}_position_ids"] = pos.expand(n * frames, -1, -1).clone()
+        if video:
+            batch["num_frames_per_video"] = torch.full((n,), frames)
+    else:
+        t_patch = 2 if family in GLM else 1
+        batch[pixels] = torch.randn(n * frames * 64, 3 * t_patch * 14 * 14, generator=g)
+        batch[f"{what}_grid_thw"] = torch.tensor([[frames, 8, 8]] * n)
+        if family == "video_llama_3":
+            batch[f"{what}_merge_sizes"] = torch.full((n,), 2)
+            if video:
+                batch["video_compression_mask"] = torch.ones(n * frames * hw, dtype=torch.bool)
+    if family != "video_llama_3":
+        batch["mm_token_type_ids"] = (batch["input_ids"] == tok).long() * (2 if video else 1)
+    return batch
+
+
 def make_inputs(family: str, n_videos: int = 1, seed: int = 0):
+    if family in GLM | GEMMA4 | {"video_llama_3"}:
+        return make_timestamped_inputs(family, [1] * n_videos, seed)
     g = torch.Generator().manual_seed(seed)
     rows, extra = [], {}
     if family in QWEN_LIKE:
@@ -202,6 +252,75 @@ def _qwen4_moe(layer_types, ple_layer_ids=None):
     return transformers.Qwen4MoeForConditionalGeneration(cfg)
 
 
+GVS, GVE, GIS, GIE = 180, 181, 182, 183  # GLM: begin/end of video, begin/end of image
+_GLM_TXT = dict(TXT, head_dim=16, pad_token_id=0,
+                rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "mrope_section": [2, 1, 1],
+                                 "partial_rotary_factor": 0.5})
+_GLM_VISION = dict(depth=2, hidden_size=32, intermediate_size=64, num_heads=2, out_hidden_size=64,
+                   image_size=56, patch_size=14, spatial_merge_size=2, temporal_patch_size=2)
+_GLM_IDS = dict(image_token_id=IMG, video_token_id=VID, image_start_token_id=GIS, image_end_token_id=GIE,
+                video_start_token_id=GVS, video_end_token_id=GVE)
+
+
+def _glm4v():
+    cfg = transformers.Glm4vConfig(text_config=dict(_GLM_TXT), vision_config=dict(_GLM_VISION), **_GLM_IDS)
+    return transformers.Glm4vForConditionalGeneration(cfg)
+
+
+def _glm46v():
+    cfg = transformers.Glm46VConfig(
+        text_config=dict(_GLM_TXT, model_type="glm4v_text"),
+        vision_config=dict(_GLM_VISION, model_type="glm4v_vision"), **_GLM_IDS)
+    return transformers.Glm46VForConditionalGeneration(cfg)
+
+
+def _glm4v_moe():
+    cfg = transformers.Glm4vMoeConfig(
+        text_config=dict(_GLM_TXT, n_routed_experts=4, num_experts_per_tok=2, moe_intermediate_size=32,
+                         n_shared_experts=1, first_k_dense_replace=1),
+        vision_config=dict(_GLM_VISION), **_GLM_IDS)
+    return transformers.Glm4vMoeForConditionalGeneration(cfg)
+
+
+def _video_llama3():
+    cfg = transformers.VideoLlama3Config(
+        vision_config=dict(hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=2,
+                           patch_size=14),
+        text_config=dict(TXT, model_type="qwen2"),
+        image_token_id=IMG, video_token_id=VID,
+    )
+    return transformers.VideoLlama3ForConditionalGeneration(cfg)
+
+
+_GEMMA_TXT = dict(TXT, head_dim=16, global_head_dim=32, layer_types=["sliding_attention", "full_attention"],
+                  sliding_window=2048)
+
+
+def _gemma4(bidirectional=None):
+    """``bidirectional=None``: like E2B/E4B (causal, per-layer embeddings); ``"vision"``: like 26B/31B."""
+
+    ple = 0 if bidirectional else 16
+    cfg = transformers.Gemma4Config(
+        text_config=dict(_GEMMA_TXT, use_bidirectional_attention=bidirectional,
+                         hidden_size_per_layer_input=ple, vocab_size_per_layer_input=200),
+        vision_config=dict(hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=2,
+                           num_key_value_heads=2, head_dim=16, patch_size=4, pooling_kernel_size=2,
+                           position_embedding_size=64),
+        image_token_id=IMG, video_token_id=VID, boi_token_id=VS, eoi_token_id=VE, audio_token_id=190,
+    )
+    return transformers.Gemma4ForConditionalGeneration(cfg)
+
+
+def _gemma4_unified():
+    cfg = transformers.Gemma4UnifiedConfig(
+        text_config=dict(_GEMMA_TXT, use_bidirectional_attention="vision"),
+        vision_config=dict(patch_size=4, pooling_kernel_size=2, mm_embed_dim=32, mm_posemb_size=16,
+                           output_proj_dims=32),
+        image_token_id=IMG, video_token_id=VID, boi_token_id=VS, eoi_token_id=VE, audio_token_id=190,
+    )
+    return transformers.Gemma4UnifiedForConditionalGeneration(cfg)
+
+
 FAMILIES = {
     "qwen2_vl": _qwen2,
     "qwen2_5_vl": _qwen25,
@@ -214,7 +333,16 @@ FAMILIES = {
     "qwen4_moe": lambda: _qwen4_moe(["indexed_attention", "indexed_attention"]),
     "llava_onevision": _llava_ov,
     "llava_next_video": _llava_next_video,
+    "glm4v": _glm4v,
+    "glm46v": _glm46v,
+    "glm4v_moe": _glm4v_moe,
+    "video_llama_3": _video_llama3,
+    "gemma4": _gemma4,
+    "gemma4_bidirectional": lambda: _gemma4("vision"),
+    "gemma4_unified": _gemma4_unified,
 }
+GLM = {"glm4v", "glm46v", "glm4v_moe"}
+GEMMA4 = {"gemma4", "gemma4_bidirectional", "gemma4_unified"}
 QWEN_LIKE = {"qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen4", "qwen3_5_moe", "qwen4_moe"}
 TIMESTAMPED = {"qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen4", "qwen3_5_moe", "qwen4_moe"}
 PATCH = {"qwen2_vl": 14, "qwen2_5_vl": 14}
@@ -222,10 +350,22 @@ PATCH = {"qwen2_vl": 14, "qwen2_5_vl": 14}
 
 # families newer than the installed transformers (e.g. Qwen4 on Python 3.10) are skipped
 NEEDS = {"qwen3_5": "Qwen3_5Config", "qwen4": "Qwen4Config", "internvl": "InternVLConfig",
-         "qwen3_5_moe": "Qwen3_5MoeConfig", "qwen4_moe": "Qwen4MoeConfig"}
+         "qwen3_5_moe": "Qwen3_5MoeConfig", "qwen4_moe": "Qwen4MoeConfig",
+         "glm4v": "Glm4vConfig", "glm46v": "Glm46VConfig", "glm4v_moe": "Glm4vMoeConfig",
+         "video_llama_3": "VideoLlama3Config", "gemma4": "Gemma4Config",
+         "gemma4_bidirectional": "Gemma4Config", "gemma4_unified": "Gemma4UnifiedConfig",
+         "smolvlm": "SmolVLMConfig"}
+
+
+# transformers releases before these cannot run the family's reference forward pass:
+# SmolVLM placed image features in fixed-size blocks; Gemma 4's forward() dropped num_frames_per_video
+MIN_VERSION = {"smolvlm": (5, 21), "gemma4": (5, 23), "gemma4_bidirectional": (5, 23), "gemma4_unified": (5, 23)}
+TF_VERSION = tuple(int(x) for x in transformers.__version__.split(".")[:2])
 
 
 def _require(family):
+    if TF_VERSION < MIN_VERSION.get(family, (0, 0)):
+        pytest.skip(f"{family} needs transformers >= {'.'.join(map(str, MIN_VERSION[family]))}")
     name = NEEDS.get(family)
     if name is not None and not hasattr(transformers, name):
         pytest.skip(f"transformers {transformers.__version__} has no {name}")
@@ -443,6 +583,196 @@ def test_hybrid_linear_attention_generate(family):
         assert model.previc_last_report.visual_tokens_after < model.previc_last_report.visual_tokens_before
     finally:
         phf.unwrap(model)
+
+
+# ---- GLM-4V, VideoLLaMA3, Gemma 4 ----------------------------------------------------------------
+
+
+def _assert_first_step_logits(model, family, inputs, num_beams, **wrap_kw):
+    """Every beam of every row must see the logits of the masked, unpruned sequence."""
+
+    phf.wrap(model, retain_ratio=0.4, **wrap_kw)
+    try:
+        out = model.generate(**inputs, max_new_tokens=3, min_new_tokens=3, do_sample=False, num_beams=num_beams,
+                             output_logits=True, return_dict_in_generate=True)
+        L = inputs["input_ids"].shape[1]
+        assert torch.equal(out.sequences[:, :L], inputs["input_ids"]) and out.sequences.shape[1] == L + 3
+        ref = _reference_logits(model, family, inputs, model.previc_last_report.keep_mask)
+        torch.testing.assert_close(out.logits[0], ref.repeat_interleave(num_beams, 0), rtol=1e-4, atol=1e-4)
+        return out
+    finally:
+        phf.unwrap(model)
+
+
+@pytest.fixture(scope="module", params=sorted(GLM | GEMMA4 | {"video_llama_3"}))
+def timestamped_model(request):
+    _require(request.param)
+    torch.manual_seed(0)
+    return request.param, FAMILIES[request.param]().eval()
+
+
+@pytest.mark.parametrize("num_beams", [1, 3])
+@torch.no_grad()
+def test_batched_generate_uneven_rows(timestamped_model, num_beams):
+    family, model = timestamped_model
+    if num_beams > 1 and TF_VERSION < (5, 19):
+        pytest.skip("generate() repeats several videos of one prompt in the wrong order for beams before 5.19")
+    inputs = make_timestamped_inputs(family, [2, 1, 2], seed=31)
+    out = _assert_first_step_logits(model, family, inputs, num_beams)
+    if family not in GLM:  # generate() derives compact 1-D positions from the mask: full reference
+        kw = dict(inputs, attention_mask=_keep_mask(model, inputs).long())
+        ref = model.generate(**kw, max_new_tokens=3, min_new_tokens=3, do_sample=False, num_beams=num_beams)
+        assert torch.equal(out.sequences, ref)
+
+
+def _keep_mask(model, inputs, **kw):
+    return phf.prune_inputs(model, inputs, 0.4, **kw)[1].keep_mask
+
+
+@torch.no_grad()
+def test_images_use_spatial_fallback(timestamped_model):
+    family, model = timestamped_model
+    inputs = make_timestamped_inputs(family, [2, 1], seed=32, kind="image")
+    kw, rep = phf.prune_inputs(model, inputs, 0.4, for_generate=False)
+    assert set(rep.selections) == {"image"} and len(rep.selections["image"]) == 3
+    assert all(s.path == "spatial_fallback" for s in rep.selections["image"])
+    ref = _reference_logits(model, family, inputs, rep.keep_mask)
+    torch.testing.assert_close(model(**kw).logits[:, -1], ref, rtol=1e-4, atol=1e-4)
+    kw, rep = phf.prune_inputs(model, inputs, 0.4, images="keep", for_generate=False)
+    assert rep.visual_tokens_before == 0 and torch.equal(kw["input_ids"], inputs["input_ids"])
+
+
+def _mixed_inputs(family, seed=33):
+    """One row: the video of one prompt followed by the images of another."""
+
+    v, i = make_timestamped_inputs(family, [1], seed), make_timestamped_inputs(family, [2], seed + 1, kind="image")
+    out = {k: x for k, x in {**v, **i}.items()}
+    for k in ("input_ids", "attention_mask", "mm_token_type_ids"):
+        if k in v:
+            out[k] = torch.cat([v[k], i[k]], dim=1)
+    return out
+
+
+@torch.no_grad()
+def test_mixed_image_video(timestamped_model):
+    family, model = timestamped_model
+    inputs = _mixed_inputs(family)
+    if family in GLM:  # one placeholder id for both: transformers itself rejects the prompt
+        with pytest.raises(NotImplementedError, match="separate calls"):
+            phf.prune_inputs(model, inputs, 0.4)
+        return
+    for policy, expect in (("auto", {"video"}), ("fallback", {"video", "image"})):
+        kw, rep = phf.prune_inputs(model, inputs, 0.4, images=policy, for_generate=False)
+        assert set(rep.selections) == expect
+        ref = _reference_logits(model, family, inputs, rep.keep_mask)
+        torch.testing.assert_close(model(**kw).logits[:, -1], ref, rtol=1e-4, atol=1e-4)
+
+
+@torch.no_grad()
+def test_video_llama3_needs_uncompressed_video():
+    _require("video_llama_3")
+    torch.manual_seed(0)
+    model = _video_llama3().eval()
+    inputs = make_timestamped_inputs("video_llama_3", [1], seed=34)
+    inputs["video_compression_mask"][20] = False
+    with pytest.raises(NotImplementedError, match="use_token_compression=False"):
+        phf.prune_inputs(model, inputs, 0.4)
+
+
+# ---- SmolVLM2: frames are "Frame from mm:ss:" image spans ------------------------------------------
+
+FAKE, GLOBAL, TILE, STAMP = 184, 185, 186, 187  # STAMP: one token standing for "\nFrame from mm:ss:"
+SMOL_SEQ = 16
+
+
+class SmolTokenizer:
+    names = {FAKE: "<fake_token_around_image>", GLOBAL: "<global-img>", TILE: "<row_1_col_1>",
+             STAMP: "\nFrame from 00:07:"}
+
+    def decode(self, ids):
+        return "".join(self.names.get(int(i), " w") for i in ids)
+
+
+class SmolProcessor:
+    tokenizer = SmolTokenizer()
+
+
+@pytest.fixture(scope="module")
+def smolvlm_model():
+    _require("smolvlm")
+    torch.manual_seed(0)
+    cfg = transformers.SmolVLMConfig(
+        vision_config=dict(hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=2,
+                           image_size=64, patch_size=8),
+        text_config=dict(TXT, model_type="llama"), scale_factor=2, image_token_id=IMG,
+    )
+    return transformers.SmolVLMForConditionalGeneration(cfg).eval()
+
+
+def make_smolvlm_inputs(rows_spec, seed=0):
+    """rows_spec: per row, a list of ("video", n_frames) / ("image", n_tiles)."""
+
+    g = torch.Generator().manual_seed(seed)
+    rows, counts = [], []
+    for spec in rows_spec:
+        row, n_spans = _text(4, g), 0
+        for kind, n in spec:
+            for i in range(n):
+                if kind == "video":
+                    row += [STAMP, FAKE, GLOBAL] + [IMG] * SMOL_SEQ + [FAKE]
+                else:
+                    row += [FAKE, TILE if i < n - 1 else GLOBAL] + [IMG] * SMOL_SEQ
+            row += ([FAKE] if kind == "image" else []) + _text(2, g)
+            n_spans += n
+        rows.append(row + _text(3, g))
+        counts.append(n_spans)
+    px = torch.zeros(len(rows), max(counts), 3, 64, 64)  # all-zero images are padding
+    mask = torch.zeros(len(rows), max(counts), 64, 64, dtype=torch.long)
+    for i, n in enumerate(counts):
+        px[i, :n] = torch.randn(n, 3, 64, 64, generator=g)
+        mask[i, :n] = 1
+    return _batch(rows, {"pixel_values": px, "pixel_attention_mask": mask})
+
+
+@pytest.mark.parametrize("spec,videos,images", [
+    ([[("video", 6)], [("video", 5)]], [6, 5], 0),
+    ([[("video", 4), ("video", 3)], [("video", 1)]], [4, 3, 1], 0),  # two videos in a row stay two
+    ([[("image", 3)], [("image", 1), ("image", 2)]], [], 6),
+    ([[("video", 6), ("image", 2)], [("image", 1), ("video", 4)]], [6, 4], 0),
+])
+@torch.no_grad()
+def test_smolvlm_pruned_equals_masked(smolvlm_model, spec, videos, images):
+    inputs = make_smolvlm_inputs(spec, seed=len(str(spec)))
+    kw, rep = phf.prune_inputs(smolvlm_model, inputs, 0.4, for_generate=False, processor=SmolProcessor())
+    assert [s.n_frames for s in rep.selections.get("video", [])] == videos
+    assert len(rep.selections.get("image", [])) == images
+    assert rep.visual_tokens_after < rep.visual_tokens_before
+    assert "pixel_values" not in kw and "pixel_attention_mask" not in kw
+    ref = _reference_logits(smolvlm_model, "smolvlm", inputs, rep.keep_mask)
+    torch.testing.assert_close(smolvlm_model(**kw).logits[:, -1], ref, rtol=1e-4, atol=1e-4)
+    kw, rep = phf.prune_inputs(smolvlm_model, inputs, 1.0, for_generate=False, processor=SmolProcessor())
+    assert torch.equal(kw["input_ids"], inputs["input_ids"])
+    torch.testing.assert_close(smolvlm_model(**kw).logits, smolvlm_model(**inputs).logits, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("num_beams", [1, 3])
+@torch.no_grad()
+def test_smolvlm_generate(smolvlm_model, num_beams):
+    inputs = make_smolvlm_inputs([[("video", 6)], [("video", 4), ("image", 2)], [("video", 3), ("video", 5)]], seed=3)
+    out = _assert_first_step_logits(smolvlm_model, "smolvlm", inputs, num_beams, processor=SmolProcessor())
+    kw = dict(inputs, attention_mask=_keep_mask(smolvlm_model, inputs, processor=SmolProcessor()).long())
+    ref = smolvlm_model.generate(**kw, max_new_tokens=3, min_new_tokens=3, do_sample=False, num_beams=num_beams)
+    assert torch.equal(out.sequences, ref)
+
+
+def test_smolvlm_clear_errors(smolvlm_model, monkeypatch):
+    inputs = make_smolvlm_inputs([[("video", 4)]])
+    with pytest.raises(ValueError, match="processor"):
+        phf.prune_inputs(smolvlm_model, inputs, 0.4)
+    # transformers up to 5.20 places image features with a fixed-block inputs_merger
+    monkeypatch.setattr(type(smolvlm_model.model), "inputs_merger", lambda *a: None, raising=False)
+    with pytest.raises(NotImplementedError, match="5.21"):
+        phf.prune_inputs(smolvlm_model, inputs, 0.4, processor=SmolProcessor())
 
 
 # ---- InternVL: frames are "FrameN: <img>...</img>" image spans --------------------------------
