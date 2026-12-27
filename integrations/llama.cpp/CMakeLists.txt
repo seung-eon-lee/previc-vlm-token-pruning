@@ -23,6 +23,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 # llama.cpp: only the libraries llama and mtmd (skipped if a parent project already added them)
+if(TARGET llama AND NOT TARGET mtmd)
+  message(FATAL_ERROR "previc: your project already adds llama.cpp, but without libmtmd. "
+                      "Set LLAMA_BUILD_MTMD to ON before adding llama.cpp.")
+endif()
 if(NOT TARGET mtmd)
   set(LLAMA_BUILD_COMMON OFF CACHE BOOL "")
   set(LLAMA_BUILD_TESTS OFF CACHE BOOL "")

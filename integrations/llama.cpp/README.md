@@ -70,7 +70,11 @@ if (ret == PREVIC_MTMD_REFUSED) {
 }
 ```
 
-In CMake, `add_subdirectory(integrations/llama.cpp)` after your own llama.cpp and link `previc-mtmd`.
+In CMake, `set(LLAMA_BUILD_MTMD ON CACHE BOOL "")` before you add your own llama.cpp (it is off by
+default in a subproject), then `add_subdirectory(integrations/llama.cpp)` and link `previc-mtmd`.
+
+The check that the prompt fits looks at the context size only. If the sequence already holds tokens
+(`n_past > 0`), make sure yourself that there is room for `previc_mtmd_max_tokens()` more.
 
 **Memory.** llama.cpp allocates the KV cache from `n_ctx` when the context is created. Pruning
 shortens what is stored in it, but memory goes down only if you also create the context with a
@@ -82,9 +86,11 @@ the stock helper. Qwen-VL prompts have text between the frames, so 16 frames alr
 and with few kept tokens per frame the calls themselves cost more than the tokens. With
 `merge_batches` text and kept tokens share batches. This is faster, most of all on a GPU, but
 llama.cpp's results depend on how the prompt is split into batches, so answers can be worded
-differently from the default (also at ratio 1). In the tests here the largest
-change of a logit was 0.5 to 2.2 (the logits span about 30), similar to what changing `n_batch` alone does. Models that do not accept such batches fall back to
-the default.
+differently from the default (also at ratio 1). In the 12 cases tested, the
+largest change of a logit was 0.46 to 2.18 (the logits span about 30), against 0 to 1.45 for changing
+`n_batch` to 32; the most likely token never changed. For models that reject such batches there is a
+fallback to the default. No tested model needed it, so it is untested, and it does not apply when a
+still image precedes the video (the call then fails).
 
 ## What is supported
 
@@ -111,7 +117,9 @@ separator tokens, such as row breaks, have not been examined; PreViC would treat
 ## Measurements
 
 16 frames of [`assets/wild_horses.webm`](../../assets/) at 640x360, default question, Q4_K_M language
-model, F16 projector, `n_batch` 2048, `n_ubatch` 512, 8 threads, 48 new tokens, greedy. TTFT = vision encoder +
+model, F16 projector, `n_batch` 2048, `n_ubatch` 512, 8 threads, 48 new tokens, greedy.
+The `--video` command above samples 45 frames, not 16; for these tables 16 evenly spaced frames were saved as
+PNG and passed with `--image ... --fps 0.667`. TTFT = vision encoder +
 selection + prefill + first token; reading and resizing the frames is not included. Change is against the stock helper.
 
 **CPU**, 8 threads on an AMD EPYC 7313 (AVX2 build), median of 3 runs:
@@ -176,8 +184,9 @@ selection + prefill + first token; reading and resizing the frames is not includ
 * **Selection runs on the CPU**, also in a CUDA build: 30-80 ms for 16 frames with 8 threads. On a fast GPU
   with a small model this can cancel the gain: Qwen3-VL-2B at r = 0.5 is not faster than the stock
   helper without `--merge-batches`.
-* **r = 1 measures the overhead of the helper.** Nothing is pruned. On the GPU it is slower than the stock helper
-  because the embeddings go through host memory; on the CPU there is no measurable difference.
+* **r = 1 measures the overhead of the helper.** Nothing is pruned. On the GPU it is slower than the stock helper;
+  about a third of the difference is the selection itself, the rest was not broken down (the embeddings also go
+  through host memory). On the CPU there is no measurable difference.
 * One clip and one question show that the pipeline works; they say nothing about accuracy on a benchmark.
 
 Answers of Qwen3-VL-2B on the GPU (default batches, cut at 48 tokens):
@@ -190,8 +199,9 @@ Answers of Qwen3-VL-2B on the GPU (default batches, cut at 48 tokens):
 [PreViC r=0.1] The video begins with a wide shot of a vast, arid landscape. In the distance, a group of horses is seen running across the terrain. The horses are scattered, with some closer to the camera and others further away. As the
 ```
 
-The other models stay on topic too. Qwen3-VL-4B takes the horses for zebras on these 16 frames, with the stock
-helper as well.
+At r = 0.5 and 0.3 the other models stay on topic too (Qwen3-VL-4B takes the horses for zebras on these 16
+frames, with the stock helper as well). **At r = 0.1 pruning causes errors:** Qwen2.5-VL-7B no longer mentions
+the horses, and on the whole clip Qwen3-VL-4B adds zebras that the stock run does not.
 
 ## Checks
 
@@ -199,6 +209,7 @@ helper as well.
 cmake -S integrations/llama.cpp -B build-llama -DPREVIC_LLAMA_BUILD_TESTS=ON
 cmake --build build-llama -j 8
 ./build-llama/bin/test-previc-mtmd model.gguf mmproj.gguf ok            # refusals and positions
+mkdir -p DIR
 ./build-llama/bin/previc-mtmd-example ... -r 1,0.5,0.3 --dump DIR       # r = 1 against the stock helper
 python integrations/llama.cpp/check_selection.py DIR                    # needs: pip install ".[torch]"
 ```

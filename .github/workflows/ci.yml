@@ -54,7 +54,7 @@ jobs:
       - name: Install
         run: |
           uv venv
-          uv pip install torch --index-url https://download.pytorch.org/whl/cpu
+          uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
           uv pip install ".[hf,test]" pytest-timeout
       - name: Test
         run: uv run --no-sync pytest -q --timeout=900 tests

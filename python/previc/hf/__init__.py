@@ -1,6 +1,6 @@
 # Copyright 2026 Seungeon Lee
 # SPDX-License-Identifier: Apache-2.0
-"""Drop-in PreViC for Hugging Face transformers (>= 5.18) vision-language models.
+"""Drop-in PreViC for Hugging Face transformers (>= 5.20) vision-language models.
 
     model = previc.hf.wrap(model, retain_ratio=0.3)
     out = model.generate(**processor_outputs)        # output keeps the ORIGINAL prompt ids
@@ -323,7 +323,7 @@ def chunk_vision(model, units: int = 1):
     call follows the language model, which PreViC shrinks.  It is independent of PreViC: it also
     applies to unpruned calls.  In fp32 the features match the all-at-once encoder to float
     rounding; in bf16 rounding accumulates differently through the vision layers, so features
-    and answers can differ slightly (see the README).  Returns the model; undo with
+    and answers can differ slightly (see docs/memory.md).  Returns the model; undo with
     :func:`unchunk_vision`.
     """
 

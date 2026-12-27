@@ -296,13 +296,13 @@ _GEMMA_TXT = dict(TXT, head_dim=16, global_head_dim=32, layer_types=["sliding_at
                   sliding_window=2048)
 
 
-def _gemma4(bidirectional=None):
+def _gemma4(bidirectional=None, **text):
     """``bidirectional=None``: like E2B/E4B (causal, per-layer embeddings); ``"vision"``: like 26B/31B."""
 
     ple = 0 if bidirectional else 16
     cfg = transformers.Gemma4Config(
         text_config=dict(_GEMMA_TXT, use_bidirectional_attention=bidirectional,
-                         hidden_size_per_layer_input=ple, vocab_size_per_layer_input=200),
+                         hidden_size_per_layer_input=ple, vocab_size_per_layer_input=200, **text),
         vision_config=dict(hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=2,
                            num_key_value_heads=2, head_dim=16, patch_size=4, pooling_kernel_size=2,
                            position_embedding_size=64),
@@ -339,10 +339,13 @@ FAMILIES = {
     "video_llama_3": _video_llama3,
     "gemma4": _gemma4,
     "gemma4_bidirectional": lambda: _gemma4("vision"),
+    # like 26B-A4B
+    "gemma4_moe": lambda: _gemma4("vision", enable_moe_block=True, num_experts=4, top_k_experts=2,
+                                  moe_intermediate_size=32),
     "gemma4_unified": _gemma4_unified,
 }
 GLM = {"glm4v", "glm46v", "glm4v_moe"}
-GEMMA4 = {"gemma4", "gemma4_bidirectional", "gemma4_unified"}
+GEMMA4 = {"gemma4", "gemma4_bidirectional", "gemma4_moe", "gemma4_unified"}
 QWEN_LIKE = {"qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen4", "qwen3_5_moe", "qwen4_moe"}
 TIMESTAMPED = {"qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen4", "qwen3_5_moe", "qwen4_moe"}
 PATCH = {"qwen2_vl": 14, "qwen2_5_vl": 14}
@@ -353,13 +356,15 @@ NEEDS = {"qwen3_5": "Qwen3_5Config", "qwen4": "Qwen4Config", "internvl": "Intern
          "qwen3_5_moe": "Qwen3_5MoeConfig", "qwen4_moe": "Qwen4MoeConfig",
          "glm4v": "Glm4vConfig", "glm46v": "Glm46VConfig", "glm4v_moe": "Glm4vMoeConfig",
          "video_llama_3": "VideoLlama3Config", "gemma4": "Gemma4Config",
-         "gemma4_bidirectional": "Gemma4Config", "gemma4_unified": "Gemma4UnifiedConfig",
+         "gemma4_bidirectional": "Gemma4Config", "gemma4_moe": "Gemma4Config",
+         "gemma4_unified": "Gemma4UnifiedConfig",
          "smolvlm": "SmolVLMConfig"}
 
 
 # transformers releases before these cannot run the family's reference forward pass:
 # SmolVLM placed image features in fixed-size blocks; Gemma 4's forward() dropped num_frames_per_video
-MIN_VERSION = {"smolvlm": (5, 21), "gemma4": (5, 23), "gemma4_bidirectional": (5, 23), "gemma4_unified": (5, 23)}
+MIN_VERSION = {"smolvlm": (5, 21), "gemma4": (5, 23), "gemma4_bidirectional": (5, 23), "gemma4_moe": (5, 23),
+               "gemma4_unified": (5, 23)}
 TF_VERSION = tuple(int(x) for x in transformers.__version__.split(".")[:2])
 
 

@@ -51,7 +51,7 @@ at most `F·T`. `anchor_share` of it goes to anchor tokens, the rest to the othe
 | Name | Where | Default | Values | Notes |
 |---|---|---|---|---|
 | `images` | `wrap`, `prune_inputs` | `auto` | `auto`, `fallback`, `keep` | image inputs: `auto` prunes them only when the request has no video, `fallback` always, `keep` never |
-| `processor` | `wrap`, `prune_inputs` | `None` | the model's processor | needed only by InternVL (frames are marked in text) |
+| `processor` | `wrap`, `prune_inputs` | `None` | the model's processor | needed only by InternVL and SmolVLM2 (frames are marked in text) |
 | `units` / `--vision-chunk` | `previc.hf.chunk_vision(model, units)`, quick start | off | 1 to the number of temporal units | encode the video this many temporal units (2 frames each) at a time, pruned or not; Qwen2-VL, Qwen2.5-VL and Qwen3-VL only; see [memory.md](memory.md#encode-the-video-in-chunks) |
 
 `previc.hf.unwrap(model)` and `previc.hf.unchunk_vision(model)` undo the two calls.

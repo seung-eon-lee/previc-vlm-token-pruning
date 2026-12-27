@@ -2,8 +2,9 @@
 
 [Back to the README](../README.md)
 
-**In short.** Keeping half of the visual tokens, PreViC stays within one percentage point of the
-unpruned model on LLaVA-OneVision 0.5B and 7B; Qwen2.5-VL 7B needs 70 % for that. It has the highest
+**In short.** By the paper's test (the 90 % interval of the difference lies above -1 point), PreViC
+matches the unpruned model with half of the visual tokens on LLaVA-OneVision 0.5B and 7B; Qwen2.5-VL
+7B needs 70 %. It has the highest
 four-benchmark average of the eleven pruning methods compared at 12 of 15 settings on these models, but
 [not everywhere](#where-previc-does-not-win): on Qwen3-VL 8B, ApET is ahead at every ratio
 compared.
@@ -17,8 +18,10 @@ compared.
 
 ## Where these numbers come from
 
-Everything on this page is taken from the camera-ready version of the paper (*PreViC: Predictive
-Visual Compression for Video Vision-Language Models*, ICLR 2027); table numbers refer to it.
+All accuracy and timing values on this page are taken from the camera-ready version of the paper (*PreViC: Predictive
+Visual Compression for Video Vision-Language Models*, ICLR 2027); table numbers refer to it. The counts
+of benchmark cells won and lost are ours, from its Tables 10 to 12, and so is the note that the
+baselines were timed in a separate run.
 
 **The numbers were made with the paper's research code, not with this package.** For
 LLaVA-OneVision that is the original LLaVA-NeXT code base, not the `-hf` port. They have not been

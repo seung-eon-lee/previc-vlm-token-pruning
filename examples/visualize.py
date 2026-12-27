@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Show which visual tokens PreViC keeps, drawn on the video itself.
 
-    pip install "previc[hf]" av pillow
+    pip install ".[hf]"     # from a clone of the repository
     python examples/visualize.py                                    # -> previc_kept_tokens.png
     python examples/visualize.py --video assets/elk_trail_camera.webm --frames 32 --animation kept.webp
     python examples/visualize.py --video my_clip.mp4 --model Qwen/Qwen3-VL-2B-Instruct

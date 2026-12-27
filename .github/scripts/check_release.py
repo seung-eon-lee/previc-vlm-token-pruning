@@ -73,9 +73,8 @@ def check_dist(folder: Path, need_all: bool) -> list[str]:
         if len([n for n in libs if re.fullmatch(r"previc/(lib)?previc\.(so|dylib|dll)", n)]) != 1:
             errors.append(f"{w.name}: expected exactly one libprevic")
         extra = [n for n in libs if not n.startswith("previc/")]
-        # Policy (see [tool.cibuildwheel] in pyproject.toml): only Linux wheels bundle a library.
-        ok = len(extra) == 1 and "libgomp" in extra[0] if "manylinux" in w.name else not extra
-        if not ok or len(libs) != 1 + len(extra):
+        # Policy (see [tool.cibuildwheel] in pyproject.toml): no wheel bundles another library.
+        if extra or len(libs) != 1:
             errors.append(f"{w.name}: unexpected bundled libraries {libs}")
     return errors
 

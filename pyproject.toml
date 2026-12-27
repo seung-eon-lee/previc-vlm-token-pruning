@@ -45,7 +45,7 @@ dependencies = ["numpy>=1.24"]
 
 [project.optional-dependencies]
 torch = ["torch>=2.1"]
-hf = ["torch>=2.1", "transformers>=5.18"]
+hf = ["torch>=2.1", "torchvision", "transformers>=5.20", "accelerate", "pillow", "av"]
 test = ["pytest>=8", "torch>=2.1"]
 
 [project.urls]
@@ -99,20 +99,15 @@ replacement = 'href="https://github.com/seung-eon-lee/previc-vlm-token-pruning/b
 # the first Python below and reuses it for the second, where it only runs the tests.
 #
 # OpenMP (it only affects the C core, i.e. numpy inputs; torch tensors never use it):
-#   Linux    on; auditwheel copies libgomp into the wheel, as scikit-learn and PyTorch do.
-#   macOS    off; a second libomp next to the one PyTorch ships can abort the process
-#            ("OMP: Error #15"), and Homebrew's libomp would raise the minimum macOS version.
-#   Windows  off, with the C runtime linked statically: the DLL needs nothing but Windows itself.
-#            (delvewheel looks only at .pyd files by default, so it would silently leave out the
-#            OpenMP DLL that a ctypes library needs.)
+# off in every wheel, so that a wheel holds nothing but Apache-2.0 code and never brings a second
+# OpenMP runtime into a process that already runs PyTorch's (on macOS that can abort the process:
+# "OMP: Error #15").  The Windows DLL also links the C runtime statically.
 # A source build (pip install --no-binary previc previc) uses OpenMP wherever CMake finds it.
 [tool.cibuildwheel]
 build = ["cp310-*", "cp314-*"]
 skip = ["*-musllinux_*"]
 test-requires = ["pytest"]
 test-command = "python -m pytest {project}/tests/test_native.py"
-
-[tool.cibuildwheel.macos]
 config-settings = { "cmake.define.PREVIC_OPENMP" = "OFF" }
 
 [tool.cibuildwheel.windows]

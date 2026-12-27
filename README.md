@@ -5,7 +5,14 @@ a vision-language model (VLM), with no training, no weight changes and one extra
 keeps the tokens that cannot be predicted from a few anchor frames and drops the rest.
 ICLR 2027 paper, Apache-2.0 code.
 
-<!-- HERO_IMAGE -->
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/kept_tokens_dark.png">
+  <img alt="Four frames of a trail-camera video, and the visual tokens PreViC keeps at retain ratios 0.5, 0.3 and 0.1. Dropped tokens are dimmed." src="assets/kept_tokens_light.png" width="900">
+</picture>
+
+<sub>Real output for Qwen2.5-VL-7B on a 10-second clip (32 frames, 5,888 visual tokens): the anchor
+frames keep the most tokens, later frames mainly what the anchors do not predict, such as the calf that walks
+in at the end. [Animation](assets/kept_tokens.webp) · [make it for your own video](#see-what-is-kept)</sub>
 
 | Visual tokens kept | 100 % (unpruned) | 50 % | 30 % | 10 % |
 |---|---:|---:|---:|---:|
@@ -32,10 +39,10 @@ ICLR 2027 paper, Apache-2.0 code.
 
 ```bash
 pip install "previc[hf] @ git+https://github.com/seung-eon-lee/previc-vlm-token-pruning"
-pip install accelerate torchvision av    # needed by the examples below
 ```
 
-<!-- PYPI -->
+This builds the small C library, so it needs a C compiler. Python 3.10 or newer; some model families need
+Python 3.11.
 
 ## Use it
 
@@ -61,18 +68,21 @@ processor = AutoProcessor.from_pretrained(model_id)
 model = AutoModelForImageTextToText.from_pretrained(model_id, dtype="auto", device_map="auto")
 model = previc.hf.wrap(model, retain_ratio=0.3)
 
-# 16 evenly spaced frames and their timing
+# 16 evenly spaced frames and their timing: count first, then keep only the sampled frames in memory
 with av.open("my_video.mp4") as video:
     fps = float(video.streams.video[0].average_rate)
-    frames = [f.to_ndarray(format="rgb24") for f in video.decode(video=0)]
-idx = np.linspace(0, len(frames) - 1, 16).round().astype(int)
-meta = {"fps": fps, "total_num_frames": len(frames), "frames_indices": idx.tolist(), "duration": len(frames) / fps}
+    total = sum(1 for _ in video.decode(video=0))
+idx = np.linspace(0, total - 1, 16).round().astype(int)
+with av.open("my_video.mp4") as video:
+    picked = {i: f.to_ndarray(format="rgb24") for i, f in enumerate(video.decode(video=0)) if i in idx}
+frames = np.stack([picked[i] for i in idx])
+meta = {"fps": fps, "total_num_frames": total, "frames_indices": idx.tolist(), "duration": total / fps}
 
 question = "Describe what happens in this video."
 messages = [{"role": "user", "content": [{"type": "video"}, {"type": "text", "text": question}]}]
 prompt = processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
-inputs = processor(text=[prompt], videos=[np.stack([frames[i] for i in idx])], video_metadata=[meta],
-                   do_sample_frames=False, return_tensors="pt").to(model.device)
+inputs = processor(text=[prompt], videos=[frames], video_metadata=[meta], do_sample_frames=False,
+                   return_tensors="pt").to(model.device)
 
 out = model.generate(**inputs, max_new_tokens=64)
 print(processor.decode(out[0, inputs["input_ids"].shape[1]:], skip_special_tokens=True))
@@ -81,10 +91,9 @@ print(report.visual_tokens_before, "->", report.visual_tokens_after, "visual tok
 ```
 
 `model.generate(..., previc_ratio=0.5)` changes the ratio for one call and `previc_ratio=None`
-turns pruning off. InternVL also needs `wrap(..., processor=processor)`. This example was run with
+turns pruning off. InternVL and SmolVLM2 also need `wrap(..., processor=processor)`. This example was run with
 Qwen2.5-VL and Qwen3-VL; `examples/quickstart.py` also handles processors without frame timing (LLaVA,
-InternVL). Every option:
-[docs/options.md](docs/options.md).
+InternVL) and portrait clips from phones. Every option: [docs/options.md](docs/options.md).
 
 ## Quick start
 
@@ -94,11 +103,14 @@ and prints token counts, time, memory and answers:
 
 ```bash
 git clone https://github.com/seung-eon-lee/previc-vlm-token-pruning && cd previc-vlm-token-pruning
-pip install ".[hf]" accelerate torchvision av
+pip install ".[hf]"
 python examples/quickstart.py        # default: Qwen/Qwen2.5-VL-7B-Instruct, 16 frames, ratios 0.5 0.3 0.1
 ```
 
-<!-- COLAB -->
+Smaller GPU? [`examples/previc_quickstart.ipynb`](examples/previc_quickstart.ipynb) does the same with
+Qwen3-VL-2B, draws the kept tokens and takes your own video. It is written for a free Colab T4 and was tested in
+fp16 on an RTX 2080 Ti (11 GB), not yet on Colab itself.
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/seung-eon-lee/previc-vlm-token-pruning/blob/main/examples/previc_quickstart.ipynb)
 
 Output on one RTX A5000 (24 GB, bf16):
 
@@ -154,25 +166,39 @@ How to read it:
 * **Answers change.** They stay on topic at 0.5 and 0.3 here, but at 0.1 Qwen2.5-VL starts with a
   single rider instead of the herd of horses. Check the ratio on your own task.
 
+### See what is kept
+
+```bash
+python examples/visualize.py --video my_clip.mp4 --frames 32 --output kept.png --animation kept.webp
+```
+
+draws the picture at the top of this page for your video. Each square is one visual token, drawn at the image
+area it was made from (the encoder's attention also mixes in other positions).
+
 ## Supported models
 
-Needs `transformers>=5.18`; the integration is experimental. `previc.hf.wrap` works on:
+Needs `transformers>=5.20`; the integration is experimental. `previc.hf.wrap` works on:
 
 | Family | Example `model_id` | Run on a real checkpoint |
 |---|---|---|
 | Qwen2-VL | `Qwen/Qwen2-VL-7B-Instruct` | no |
 | Qwen2.5-VL | `Qwen/Qwen2.5-VL-7B-Instruct` | 7B |
-| Qwen3-VL, Qwen3-VL MoE | `Qwen/Qwen3-VL-8B-Instruct` | 8B |
+| Qwen3-VL, Qwen3-VL MoE | `Qwen/Qwen3-VL-8B-Instruct` | 8B; 2B (notebook) |
 | Qwen3.5, Qwen3.5 MoE | `Qwen/Qwen3.5-4B` | 4B, 35B-A3B |
 | Qwen4 MoE | `Qwen/Qwen4-35B-A3B` | 35B-A3B |
 | LLaVA-OneVision | `llava-hf/llava-onevision-qwen2-7b-ov-hf` | 0.5B |
 | LLaVA-NeXT-Video | `llava-hf/LLaVA-NeXT-Video-7B-hf` | 7B |
 | InternVL3, InternVL3.5 | `OpenGVLab/InternVL3-2B-hf` | InternVL3-2B |
+| SmolVLM2 | `HuggingFaceTB/SmolVLM2-2.2B-Instruct` | 500M, 2.2B |
+| GLM-4.1V, 4.5V, 4.6V | `zai-org/GLM-4.1V-9B-Thinking` | GLM-4.1V-9B |
+| VideoLLaMA3 | `lkhl/VideoLLaMA3-2B-Image-HF` | 2B |
+| Gemma 4 | `google/gemma-4-E2B-it` | E2B, 12B |
 
-<!-- MODELS_NEW -->
+"Run" means one short video end to end, not a benchmark. Small models tolerate less pruning: SmolVLM2 already
+loses the main subject of our test clip at 0.3.
 
 Families without a real-checkpoint run are covered by tests on tiny random-weight models.
-[docs/supported_models.md](docs/supported_models.md) lists all 46 model ids one by one, what was
+[docs/supported_models.md](docs/supported_models.md) lists all 61 model ids one by one, what was
 checked, and the notes per family.
 
 ## Without transformers
@@ -201,9 +227,31 @@ previc_report rep;
 int32_t k = previc_select(feats, F, T, D, D, &p, keep, cap, NULL, &rep);  // feats: float[F*T*D]
 ```
 
-<!-- LLAMACPP -->
+### llama.cpp
 
-A llama.cpp integration for `libmtmd` video embeddings is in progress.
+[`integrations/llama.cpp`](integrations/llama.cpp/) prunes video tokens with an unmodified llama.cpp (no fork). It
+replaces one `libmtmd` call and is tested with Qwen3-VL, Qwen2.5-VL and InternVL3 GGUF models on CPU and CUDA:
+
+```bash
+cmake -S integrations/llama.cpp -B build-llama -DCMAKE_BUILD_TYPE=Release   # NVIDIA GPU: add -DGGML_CUDA=ON
+cmake --build build-llama -j 8
+./build-llama/bin/previc-mtmd-example -m model.gguf --mmproj mmproj.gguf \
+    --video assets/wild_horses.webm -r 0.5,0.3 -t 8 --repeat 1
+```
+
+Time to first token against the unmodified llama.cpp helper (16 frames of the bundled clip, Q4_K_M model, F16
+projector; the command above samples 45 frames):
+
+| Model | Device | unpruned | r = 0.5 | r = 0.3 |
+|---|---|---:|---:|---:|
+| Qwen2.5-VL-7B | CPU, 8 threads (EPYC 7313) | 66.4 s | 44.6 s (-33 %) | 36.5 s (-45 %) |
+| Qwen3-VL-2B | CPU, 8 threads (EPYC 7313) | 18.1 s | 14.0 s (-22 %) | 12.5 s (-31 %) |
+| Qwen2.5-VL-7B | RTX A5000 | 1226 ms | 1027 ms (-16 %) | 906 ms (-26 %) |
+| Qwen3-VL-4B | RTX A5000 | 565 ms | 529 ms (-6 %) | 467 ms (-17 %) |
+| Qwen3-VL-2B | RTX A5000 | 381 ms | 397 ms (+4 %) | 354 ms (-7 %) |
+
+The vision encoder still sees every frame, so small models on a fast GPU gain little. An option that batches text
+and video tokens together, and all measurements: [integration README](integrations/llama.cpp/README.md).
 
 ## How it works
 
@@ -226,6 +274,8 @@ LLaVA families are passed through unpruned.
 | [docs/supported_models.md](docs/supported_models.md) | every `model_id`, what was checked, notes per family |
 | [docs/memory.md](docs/memory.md) | GPU memory by stage; chunked video encoding and its costs |
 | [docs/options.md](docs/options.md) | every option, its range and its effect on accuracy; budget modes |
+| [integrations/llama.cpp](integrations/llama.cpp/README.md) | llama.cpp helper: build, use, limits, measurements |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | how to add a model family; bug reports and model requests are welcome in the [issues](https://github.com/seung-eon-lee/previc-vlm-token-pruning/issues) |
 
 ## Citation
 
@@ -244,4 +294,4 @@ Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 <sub>Keywords: visual token pruning, token compression, token merging alternative, video LLM
 acceleration, efficient multimodal inference, KV-cache reduction, edge AI, Qwen2.5-VL, Qwen3-VL,
-LLaVA-OneVision, InternVL, llama.cpp.</sub>
+LLaVA-OneVision, InternVL, SmolVLM2, GLM-4.1V, Gemma 4, llama.cpp.</sub>

@@ -7,7 +7,3 @@ Portions intended for contribution to third-party projects (for example the
 llama.cpp integration under integrations/llama.cpp/) may additionally be offered
 under the MIT License where the receiving project requires it; such files say so
 in their headers.
-
-The Linux binary wheels on PyPI also contain a copy of the GNU OpenMP runtime library (libgomp,
-in previc.libs/), part of GCC, licensed under GPL-3.0-or-later WITH GCC-exception-3.1; source code:
-https://gcc.gnu.org/. The source distribution and the other wheels do not contain it.

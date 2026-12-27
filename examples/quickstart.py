@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """PreViC quick start: prune the visual tokens of a video and compare with the unpruned model.
 
-    pip install "previc[hf]" av
+    pip install ".[hf]"                                             # from a clone of the repository
     python examples/quickstart.py                                   # bundled public-domain clip
     python examples/quickstart.py --model Qwen/Qwen3-VL-8B-Instruct --ratios 0.5 0.3 0.1
     python examples/quickstart.py --video my_clip.mp4 --question "What is the person doing?"
@@ -35,19 +35,38 @@ DEFAULT_VIDEO = Path(__file__).resolve().parents[1] / "assets" / "wild_horses.we
 def read_frames(path, n_frames):
     """Uniformly sample `n_frames` RGB frames; also return the metadata Qwen processors use."""
 
+    # Two passes: count the frames, then convert only the sampled ones. Holding every decoded frame of
+    # a one-minute 1080p clip would take more than 10 GB of RAM.
     with av.open(str(path)) as container:
         stream = container.streams.video[0]
-        frames = [f.to_ndarray(format="rgb24") for f in container.decode(stream)]
         fps = float(stream.average_rate or 25)
-    idx = np.linspace(0, len(frames) - 1, n_frames).round().astype(int)
-    meta = {"fps": fps, "total_num_frames": len(frames), "frames_indices": idx.tolist(),
-            "duration": len(frames) / fps}
-    return np.stack([frames[i] for i in idx]), meta
+        total = sum(1 for _ in container.decode(stream))
+    if total == 0:
+        raise ValueError(f"no video frames in {path}")
+    idx = np.linspace(0, total - 1, n_frames).round().astype(int)
+    wanted, picked = set(idx.tolist()), {}
+    with av.open(str(path)) as container:
+        for i, frame in enumerate(container.decode(video=0)):
+            if i in wanted:
+                picked[i] = _upright(frame.to_ndarray(format="rgb24"), getattr(frame, "rotation", 0))
+                if len(picked) == len(wanted):
+                    break
+    meta = {"fps": fps, "total_num_frames": total, "frames_indices": idx.tolist(), "duration": total / fps}
+    return np.stack([picked[i] for i in idx.tolist()]), meta
+
+
+def _upright(image, rotation):
+    """Apply a video's rotation metadata (degrees counter-clockwise; phones store portrait clips this way)."""
+
+    return np.ascontiguousarray(np.rot90(image, k=round(rotation / 90) % 4))
 
 
 def build_inputs(processor, frames, meta, question):
     messages = [{"role": "user", "content": [{"type": "video"}, {"type": "text", "text": question}]}]
     text = processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
+    if type(processor).__name__ == "VideoLlama3Processor":  # its own token compressor must be off
+        return processor(text=[text], videos=[frames], video_metadata=[meta], do_sample_frames=False,
+                         use_token_compression=False, return_tensors="pt")
     try:  # Qwen-style processors take frame metadata (timestamps); others ignore it or refuse it
         inputs = processor(text=[text], videos=[frames], video_metadata=[meta], do_sample_frames=False,
                            return_tensors="pt")
@@ -150,7 +169,7 @@ def main():
                               min_keep_per_frame=args.min_keep_per_frame, budget_mode=args.budget_mode)
     processor = AutoProcessor.from_pretrained(args.model, trust_remote_code=args.trust_remote_code)
     model = AutoModelForImageTextToText.from_pretrained(args.model, dtype=torch.bfloat16, device_map="auto")
-    # processor= is only needed by families that mark video frames in text (InternVL)
+    # processor= is only needed by families that mark video frames in text (InternVL, SmolVLM2)
     model = previc.hf.wrap(model, retain_ratio=args.ratios[0], config=cfg, processor=processor)
     if args.vision_chunk > 0:  # bounds the vision encoder's memory, pruned or not
         previc.hf.chunk_vision(model, args.vision_chunk)
